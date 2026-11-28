@@ -21,6 +21,10 @@ AUDIO8_ONNX_REPO = "Edge0/audio8-TTS-0.1B-ONNX-INT8"
 AUDIO8_PT_REPO = "Edge0/Audio8-TTS-Preview-0.1b"
 HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
 
+RVC_BASE_REPO = "TigreGotico/voiceclonnx-rvc"
+RVC_FCPE_REPO = "sunnymeadsound/SunnyRVC-models"
+RVC_PRETRAINED_REPO = "lj1995/VoiceConversionWebUI"
+
 SENSEVOICE_INT8_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
     "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2025-09-09.tar.bz2"
@@ -28,6 +32,11 @@ SENSEVOICE_INT8_URL = (
 SILERO_VAD_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
 )
+
+
+def _hf_resolve_url(repo_id: str, filename: str, *, hf_endpoint: str | None = None) -> str:
+    base = (hf_endpoint or "https://huggingface.co").strip().rstrip("/")
+    return f"{base}/{repo_id}/resolve/main/{filename}"
 
 
 def safe_extract_tar_bz2(archive_path: Path, dest_dir: Path) -> None:
@@ -130,6 +139,48 @@ def download_silero_vad(
     return download_file(url, vad_path, on_progress=on_progress)
 
 
+def download_rvc_base_models(
+    rvc_dir: Path,
+    *,
+    hq_fp32: bool = False,
+    include_rmvpe: bool = False,
+    hf_endpoint: str | None = None,
+    on_progress: Callable[[str, int, int | None], None] | None = None,
+) -> dict[str, Path]:
+    """Download pure-ONNX RVC v2 base models (ContentVec-768 + FCPE + optional RMVPE).
+
+    Default lightweight bundle (~157 MB total):
+    - `contentvec_768l12_q8.onnx` (91 MB, MIT)
+    - `fcpe.onnx` (66 MB, MIT — 3x faster than RMVPE on CPU)
+    Set `hq_fp32=True` for FP32 ContentVec + RMVPE (recommended on GPU).
+    """
+    rvc_dir.mkdir(parents=True, exist_ok=True)
+    targets: list[tuple[str, str, str]] = [
+        (
+            "contentvec_768l12.onnx" if hq_fp32 else "contentvec_768l12_q8.onnx",
+            RVC_BASE_REPO,
+            "contentvec_768l12.onnx" if hq_fp32 else "contentvec_768l12_q8.onnx",
+        ),
+        ("fcpe.onnx", RVC_FCPE_REPO, "fcpe.onnx"),
+    ]
+    if include_rmvpe or hq_fp32:
+        rm_name = "rmvpe.onnx" if hq_fp32 else "rmvpe_q8.onnx"
+        targets.append((rm_name, RVC_BASE_REPO, rm_name))
+
+    downloaded: dict[str, Path] = {}
+    for local_name, repo, remote_name in targets:
+        dest = rvc_dir / local_name
+        url = _hf_resolve_url(repo, remote_name, hf_endpoint=hf_endpoint)
+        cb = (
+            (lambda done, total, _n=local_name: on_progress(_n, done, total))
+            if on_progress is not None
+            else None
+        )
+        download_file(url, dest, timeout=120, on_progress=cb)
+        downloaded[local_name] = dest
+    return downloaded
+
+
 def inspect_models(cfg: AppConfig) -> dict[str, Any]:
     """Inspect local availability of Audio8 ONNX, registration encoder, ASR, and Silero VAD."""
     model_dir = Path(cfg.paths.model_dir)
@@ -174,6 +225,22 @@ def inspect_models(cfg: AppConfig) -> dict[str, Any]:
 
     silero_ready = vad_path.is_file()
 
+    rvc_dir = Path(cfg.paths.rvc_model_dir)
+    rvc_voices_dir = Path(cfg.paths.rvc_voices_dir)
+    from a8vc.rvc.contentvec import resolve_contentvec_path
+    from a8vc.rvc.f0 import resolve_f0_model_path
+
+    cv_path = resolve_contentvec_path(rvc_dir, prefer_int8=True)
+    fcpe_ready = (rvc_dir / "fcpe.onnx").is_file()
+    rmvpe_ready = (rvc_dir / "rmvpe_q8.onnx").is_file() or (rvc_dir / "rmvpe.onnx").is_file()
+    resolved_f0, _ = resolve_f0_model_path(rvc_dir, cfg.rvc.f0_method, prefer_int8=True)
+    rvc_voice_count = (
+        len([p for p in rvc_voices_dir.glob("*.onnx") if not p.name.startswith(".")])
+        if rvc_voices_dir.is_dir()
+        else 0
+    )
+    rvc_base_ready = cv_path is not None
+
     return {
         "audio8_onnx": {
             "ready": audio8_ready,
@@ -195,9 +262,22 @@ def inspect_models(cfg: AppConfig) -> dict[str, Any]:
             "path": str(vad_path),
             "optional": True,
         },
+        "rvc": {
+            "ready": rvc_base_ready and rvc_voice_count > 0,
+            "base_ready": rvc_base_ready,
+            "contentvec_ready": cv_path is not None,
+            "contentvec_path": str(cv_path) if cv_path else "",
+            "fcpe_ready": fcpe_ready,
+            "rmvpe_ready": rmvpe_ready,
+            "active_f0_backend": resolved_f0,
+            "voice_count": rvc_voice_count,
+            "path": str(rvc_dir),
+            "voices_path": str(rvc_voices_dir),
+        },
         "ready_for_tts": audio8_ready,
         "ready_for_enroll": registration_ready,
         "ready_for_vc": audio8_ready and asr_ready,
+        "ready_for_rvc": rvc_base_ready and rvc_voice_count > 0,
     }
 
 
@@ -255,6 +335,8 @@ class ModelDownloadManager:
         include_registration: bool = True,
         asr_sensevoice: bool = True,
         silero_vad: bool = True,
+        rvc_base: bool = False,
+        rvc_hq: bool = False,
         hf_endpoint: str | None = None,
         onnx_repo: str = AUDIO8_ONNX_REPO,
     ) -> dict[str, Any]:
@@ -265,6 +347,8 @@ class ModelDownloadManager:
             steps.append("asr_sensevoice")
         if silero_vad:
             steps.append("silero_vad")
+        if rvc_base:
+            steps.append("rvc_base")
         if not steps:
             raise ValueError("Select at least one model component to download.")
 
@@ -343,6 +427,35 @@ class ModelDownloadManager:
                             message="正在下载 Silero VAD ONNX (~2 MB)...",
                         )
                         download_silero_vad(Path(self._cfg.paths.vad_model_path))
+                    elif step == "rvc_base":
+                        _update(
+                            current_step=step,
+                            percent=base_pct + 2.0,
+                            message="正在下载 RVC 低延迟基础模型 (ContentVec + FCPE)...",
+                        )
+
+                        def _rvc_prog(
+                            fname: str,
+                            done: int,
+                            size: int | None,
+                            _base: float = base_pct,
+                            _span: float = span_pct,
+                        ) -> None:
+                            frac = (done / size) if size else 0.5
+                            mb = done / (1024 * 1024)
+                            total_str = f"/{size / (1024 * 1024):.1f} MB" if size else ""
+                            _update(
+                                percent=_base + frac * _span * 0.9,
+                                message=f"正在下载 RVC {fname} ({mb:.1f}{total_str})...",
+                            )
+
+                        download_rvc_base_models(
+                            Path(self._cfg.paths.rvc_model_dir),
+                            hq_fp32=rvc_hq,
+                            include_rmvpe=rvc_hq,
+                            hf_endpoint=hf_endpoint,
+                            on_progress=_rvc_prog,
+                        )
 
                     _update(
                         completed_steps=idx + 1,

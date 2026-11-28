@@ -16,6 +16,7 @@ venv/
 models/
 voices/*.a8voice
 voices/.builtins_seeded
+voices/rvc/*.json
 outputs/
 *.wav
 *.flac

@@ -6,6 +6,8 @@ model_dir = "models/audio8-tts-0.1b-onnx-int8"
 voices_dir = "voices"
 asr_model_dir = "models/asr"
 vad_model_path = "models/vad/silero_vad.onnx"
+rvc_model_dir = "models/rvc"
+rvc_voices_dir = "voices/rvc"
 
 [runtime]
 # ONNX Execution Provider: "cpu" | "cuda" | "coreml" | "dml" | "auto"
@@ -68,10 +70,33 @@ num_threads = 2
 provider = "cpu"
 
 [engine]
-# "cascaded" (Track 1: 零训练即用) | "codec_s2s" (Track 2: 原生 Codec 空间实验/微调引擎)
+# "cascaded" (Audio8-TTS 零样本变声) | "rvc" (纯 ONNX RVC v2 超低延迟 100~300ms 实时变声) | "codec_s2s"
 mode = "cascaded"
 # 仅保留最新 1 段待合成语音，严格杜绝积压雪崩保证最低端到端延迟
 max_pending_segments = 1
+
+[rvc]
+# F0 音高提取算法: "auto" (CPU 优先 FCPE，GPU 优先 RMVPE) | "fcpe" | "rmvpe" | "dsp"
+f0_method = "auto"
+# 基础编码器精度: "auto" (CPU 自动选 INT8 q8，GPU 自动选 FP32) | "int8" | "fp32"
+precision = "auto"
+# 流式单块时长 (ms)：GPU 可低至 80~120ms，CPU 推荐 160~200ms
+block_ms = 160
+# 滑窗历史上下文时长 (ms)，提升连贯度且不增加算法延迟
+extra_context_ms = 240
+# Vocoder (NetG) 尾部前置上下文 (ms)，截断头部多余帧可提速 2x
+vocoder_context_ms = 80
+# SOLA 相位对齐交叉淡变时长 (ms) 与搜索窗口 (ms)
+crossfade_ms = 30
+sola_search_ms = 10
+# 变调半音数（男变女建议 +12，女变男建议 -12）
+f0_up_key = 0.0
+# 静音门限 (dBFS)，低于此门限跳过推理直接输出静音
+noise_gate_db = -48.0
+# 源音频响度包络融合比例 (0.0~1.0)
+rms_mix_rate = 0.25
+# 并行执行 ContentVec 与 F0 提取
+parallel_encoders = true
 
 [server]
 host = "127.0.0.1"

@@ -10,9 +10,9 @@ from typing import Any
 
 from a8vc.audio.device import LocalAudioBridge
 from a8vc.config import AppConfig
-from a8vc.engine.base import VCOutputEvent
-from a8vc.engine.cascaded import CascadedVCEngine, RealtimeVCWorker
-from a8vc.voices.format import VoicePack
+from a8vc.engine.base import VCOutputEvent, VoiceConversionEngine
+from a8vc.engine.cascaded import RealtimeVCWorker
+from a8vc.engine.rvc import RVCVCEngine, StreamingRVCWorker
 
 
 def _normalize_device_id(value: str | int | None) -> str | int | None:
@@ -36,8 +36,8 @@ class LocalLiveSessionManager:
         self,
         cfg: AppConfig,
         *,
-        create_engine: Callable[[str | None], CascadedVCEngine],
-        load_voice: Callable[[str], VoicePack],
+        create_engine: Callable[..., VoiceConversionEngine],
+        load_voice: Callable[..., Any],
         on_voice_active: Callable[[str], None] | None = None,
         bridge_factory: Callable[..., Any] = LocalAudioBridge,
     ) -> None:
@@ -49,9 +49,10 @@ class LocalLiveSessionManager:
 
         self._lock = threading.RLock()
         self._running = False
-        self._engine: CascadedVCEngine | None = None
-        self._worker: RealtimeVCWorker | None = None
+        self._engine: VoiceConversionEngine | None = None
+        self._worker: RealtimeVCWorker | StreamingRVCWorker | None = None
         self._bridge: Any = None
+        self._engine_mode: str = cfg.engine.mode
 
         self._voice_id: str | None = None
         self._input_device: str | int | None = None
@@ -61,6 +62,18 @@ class LocalLiveSessionManager:
         self._last_metrics: dict[str, Any] | None = None
         self._last_error: str = ""
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=25)
+
+    def _call_load_voice(self, voice_id: str, engine_mode: str) -> Any:
+        try:
+            return self._load_voice(voice_id, engine_mode=engine_mode)
+        except TypeError:
+            return self._load_voice(voice_id)
+
+    def _call_create_engine(self, voice_id: str | None, engine_mode: str) -> VoiceConversionEngine:
+        try:
+            return self._create_engine(voice_id, engine_mode=engine_mode)
+        except TypeError:
+            return self._create_engine(voice_id)
 
     def _record_event(self, kind: str, payload: dict[str, Any]) -> None:
         entry = {"ts": round(time.time(), 3), "type": kind, **payload}
@@ -73,21 +86,26 @@ class LocalLiveSessionManager:
         voice_id: str,
         input_device: str | int | None = None,
         output_device: str | int | None = None,
+        engine_mode: str | None = None,
+        rvc_params: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Start local microphone -> voice conversion -> speaker/virtual-cable playback."""
         in_dev = _normalize_device_id(input_device)
         out_dev = _normalize_device_id(output_device)
-        pack = self._load_voice(voice_id)
+        mode = (engine_mode or self._cfg.engine.mode or "cascaded").strip().lower()
+        pack = self._call_load_voice(voice_id, mode)
 
         with self._lock:
             if self._running:
                 self._stop_locked()
 
-            engine: CascadedVCEngine | None = None
-            worker: RealtimeVCWorker | None = None
+            engine: VoiceConversionEngine | None = None
+            worker: RealtimeVCWorker | StreamingRVCWorker | None = None
             bridge: Any = None
             try:
-                engine = self._create_engine(pack.voice_id)
+                engine = self._call_create_engine(pack.voice_id, mode)
+                if isinstance(engine, RVCVCEngine) and rvc_params:
+                    engine.update_params(**{k: v for k, v in rvc_params.items() if v is not None})
                 warm_ms = engine.set_voice(pack, warm=True)
 
                 def _on_event(event: VCOutputEvent) -> None:
@@ -108,6 +126,7 @@ class LocalLiveSessionManager:
                         active_bridge.playback.push(event.audio, source_sr=event.sample_rate)
                     if event.is_final:
                         metrics = {
+                            "mode": mode,
                             "voice_id": event.voice_id,
                             "asr_ms": event.asr_ms,
                             "prefill_ms": event.prefill_ms,
@@ -117,7 +136,8 @@ class LocalLiveSessionManager:
                         }
                         with self._lock:
                             self._last_metrics = metrics
-                        self._record_event("metrics", metrics)
+                        if mode != "rvc":
+                            self._record_event("metrics", metrics)
 
                 def _on_error(exc: Exception) -> None:
                     msg = f"{type(exc).__name__}: {exc}"
@@ -125,16 +145,25 @@ class LocalLiveSessionManager:
                         self._last_error = msg
                     self._record_event("error", {"message": msg})
 
-                worker = RealtimeVCWorker(
-                    engine,
-                    _on_event,
-                    max_pending_segments=self._cfg.engine.max_pending_segments,
-                    on_error=_on_error,
-                )
+                if isinstance(engine, RVCVCEngine):
+                    worker = StreamingRVCWorker(
+                        engine,
+                        _on_event,
+                        on_error=_on_error,
+                    )
+                else:
+                    worker = RealtimeVCWorker(
+                        engine,  # type: ignore[arg-type]
+                        _on_event,
+                        max_pending_segments=self._cfg.engine.max_pending_segments,
+                        on_error=_on_error,
+                    )
                 bridge = self._bridge_factory(
                     on_input_chunk=worker.submit_audio,
                     input_sample_rate=self._cfg.audio.input_sample_rate,
-                    output_sample_rate=self._cfg.audio.output_sample_rate,
+                    output_sample_rate=engine.output_sample_rate
+                    if isinstance(engine, RVCVCEngine)
+                    else self._cfg.audio.output_sample_rate,
                     input_block_ms=self._cfg.audio.input_block_ms,
                     input_device=in_dev,
                     output_device=out_dev,
@@ -145,6 +174,7 @@ class LocalLiveSessionManager:
 
                 self._engine = engine
                 self._worker = worker
+                self._engine_mode = engine.mode
                 self._running = True
                 self._voice_id = pack.voice_id
                 self._input_device = in_dev
@@ -154,13 +184,14 @@ class LocalLiveSessionManager:
                 self._record_event(
                     "started",
                     {
+                        "mode": engine.mode,
                         "voice_id": pack.voice_id,
                         "warm_ms": round(warm_ms, 2),
                         "input_sr": getattr(
                             bridge, "active_input_sample_rate", self._cfg.audio.input_sample_rate
                         ),
                         "output_sr": getattr(
-                            bridge, "active_output_sample_rate", self._cfg.audio.output_sample_rate
+                            bridge, "active_output_sample_rate", engine.output_sample_rate
                         ),
                     },
                 )
@@ -187,7 +218,11 @@ class LocalLiveSessionManager:
 
     def switch_voice(self, voice_id: str) -> dict[str, Any]:
         """Hot-switch target voice while keeping local audio devices running."""
-        pack = self._load_voice(voice_id)
+        with self._lock:
+            if not self._running or self._engine is None:
+                raise RuntimeError("Local live voice conversion is not running.")
+            mode = self._engine.mode
+        pack = self._call_load_voice(voice_id, mode)
         with self._lock:
             if not self._running or self._engine is None:
                 raise RuntimeError("Local live voice conversion is not running.")
@@ -198,15 +233,27 @@ class LocalLiveSessionManager:
             self._voice_id = pack.voice_id
             self._record_event(
                 "voice_changed",
-                {"voice_id": pack.voice_id, "warm_ms": round(warm_ms, 2)},
+                {"mode": self._engine.mode, "voice_id": pack.voice_id, "warm_ms": round(warm_ms, 2)},
             )
             if self._on_voice_active is not None:
                 self._on_voice_active(pack.voice_id)
             return {
+                "mode": self._engine.mode,
                 "voice_id": pack.voice_id,
                 "warm_ms": round(warm_ms, 2),
                 "running": True,
             }
+
+    def update_rvc_params(self, **params: Any) -> dict[str, Any]:
+        """Hot-update pitch shift, block size, or noise gate on an active RVC live session."""
+        with self._lock:
+            if not self._running or not isinstance(self._engine, RVCVCEngine):
+                raise RuntimeError("No active RVC live session is running.")
+            updated = self._engine.update_params(
+                **{k: v for k, v in params.items() if v is not None}
+            )
+            self._record_event("rvc_params", updated)
+            return updated
 
     def flush(self) -> bool:
         """Force-flush the current buffered speech segment immediately."""
@@ -266,6 +313,7 @@ class LocalLiveSessionManager:
                 )
             return {
                 "running": self._running,
+                "engine_mode": self._engine.mode if self._engine is not None else self._engine_mode,
                 "voice_id": self._voice_id,
                 "input_device": self._input_device,
                 "output_device": self._output_device,
@@ -277,6 +325,9 @@ class LocalLiveSessionManager:
                 else 0.0,
                 "last_transcript": self._last_transcript,
                 "last_metrics": self._last_metrics,
+                "rvc_stats": self._engine.stats()
+                if isinstance(self._engine, RVCVCEngine)
+                else None,
                 "last_error": self._last_error,
                 "events": list(self._recent_events)[-10:],
             }

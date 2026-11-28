@@ -23,6 +23,8 @@ class PathsConfig(BaseModel):
     voices_dir: Path = Path("voices")
     asr_model_dir: Path = Path("models/asr")
     vad_model_path: Path = Path("models/vad/silero_vad.onnx")
+    rvc_model_dir: Path = Path("models/rvc")
+    rvc_voices_dir: Path = Path("voices/rvc")
 
 
 class RuntimeConfig(BaseModel):
@@ -74,8 +76,25 @@ class ASRConfig(BaseModel):
 
 
 class EngineConfig(BaseModel):
-    mode: Literal["cascaded", "codec_s2s"] = "cascaded"
+    mode: Literal["cascaded", "rvc", "codec_s2s"] = "cascaded"
     max_pending_segments: int = Field(default=1, ge=1, le=16)
+
+
+class RVCConfig(BaseModel):
+    f0_method: Literal["auto", "fcpe", "rmvpe", "dsp"] = "auto"
+    precision: Literal["auto", "int8", "fp32"] = "auto"
+    block_ms: int = Field(default=160, ge=40, le=500)
+    extra_context_ms: int = Field(default=240, ge=80, le=1200)
+    vocoder_context_ms: int = Field(default=80, ge=0, le=400)
+    crossfade_ms: int = Field(default=30, ge=10, le=100)
+    sola_search_ms: int = Field(default=10, ge=0, le=30)
+    f0_up_key: float = Field(default=0.0, ge=-24.0, le=24.0)
+    noise_gate_db: float = Field(default=-48.0, ge=-90.0, le=0.0)
+    rms_mix_rate: float = Field(default=0.25, ge=0.0, le=1.0)
+    f0_min: float = Field(default=50.0, ge=20.0, le=200.0)
+    f0_max: float = Field(default=1100.0, ge=300.0, le=2000.0)
+    voice_cache_size: int = Field(default=3, ge=1, le=16)
+    parallel_encoders: bool = True
 
 
 class ServerConfig(BaseModel):
@@ -91,6 +110,7 @@ class AppConfig(BaseModel):
     vad: VADConfig = Field(default_factory=VADConfig)
     asr: ASRConfig = Field(default_factory=ASRConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
+    rvc: RVCConfig = Field(default_factory=RVCConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
 
 
@@ -112,6 +132,8 @@ def _env_overrides() -> dict[str, Any]:
         "A8VC_VOICES_DIR": ("paths", "voices_dir"),
         "A8VC_ASR_MODEL_DIR": ("paths", "asr_model_dir"),
         "A8VC_VAD_MODEL_PATH": ("paths", "vad_model_path"),
+        "A8VC_RVC_MODEL_DIR": ("paths", "rvc_model_dir"),
+        "A8VC_RVC_VOICES_DIR": ("paths", "rvc_voices_dir"),
         "A8VC_PROVIDER": ("runtime", "provider"),
         "A8VC_THREADS": ("runtime", "threads"),
         "A8VC_AR_THREADS": ("runtime", "ar_threads"),
@@ -125,6 +147,12 @@ def _env_overrides() -> dict[str, Any]:
         "A8VC_PIPELINE_DECODE": ("runtime", "pipeline_decode"),
         "A8VC_ASR_BACKEND": ("asr", "backend"),
         "A8VC_ENGINE_MODE": ("engine", "mode"),
+        "A8VC_RVC_F0_METHOD": ("rvc", "f0_method"),
+        "A8VC_RVC_PRECISION": ("rvc", "precision"),
+        "A8VC_RVC_BLOCK_MS": ("rvc", "block_ms"),
+        "A8VC_RVC_EXTRA_CONTEXT_MS": ("rvc", "extra_context_ms"),
+        "A8VC_RVC_F0_UP_KEY": ("rvc", "f0_up_key"),
+        "A8VC_RVC_NOISE_GATE_DB": ("rvc", "noise_gate_db"),
         "A8VC_HOST": ("server", "host"),
         "A8VC_PORT": ("server", "port"),
         "A8VC_DEFAULT_VOICE": ("server", "default_voice"),
@@ -192,8 +220,14 @@ def load_config(
         cfg.paths.vad_model_path = resolve_readonly_or_writable_path(
             cfg.paths.vad_model_path, data_dir=data_dir, must_be_writable=False
         )
+        cfg.paths.rvc_model_dir = resolve_readonly_or_writable_path(
+            cfg.paths.rvc_model_dir, data_dir=data_dir, must_be_writable=False
+        )
         cfg.paths.voices_dir = resolve_readonly_or_writable_path(
             cfg.paths.voices_dir, data_dir=data_dir, must_be_writable=True
+        )
+        cfg.paths.rvc_voices_dir = resolve_readonly_or_writable_path(
+            cfg.paths.rvc_voices_dir, data_dir=data_dir, must_be_writable=True
         )
 
     return cfg

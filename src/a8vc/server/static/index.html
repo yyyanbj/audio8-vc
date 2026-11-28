@@ -238,7 +238,7 @@
         <img class="brand-icon" src="/icon.svg" alt="Audio8-VC" width="46" height="46" />
         <div>
           <h1>Audio8-VC 实时变声器</h1>
-          <p class="sub">Edge0-AI Audio8-TTS-0.1B (ONNX INT8) · 独立 <code>.a8voice</code> 音色包 · 低内存前缀缓存</p>
+          <p class="sub">双引擎：纯 ONNX RVC v2 超低延迟 (100~300ms) + Edge0 Audio8-0.1B 零样本克隆</p>
           <div class="pill-bar">
             <span class="pill" id="pill-status">检测服务中...</span>
             <span class="pill" id="pill-provider">加速后端: --</span>
@@ -261,6 +261,7 @@
         <button class="secondary small" id="btn-refresh-models">刷新状态</button>
       </div>
       <div class="pill-bar" id="model-pills">
+        <span class="pill" id="m-rvc">RVC 低延迟基础模型: 检测中</span>
         <span class="pill" id="m-audio8">Audio8-0.1B ONNX: 检测中</span>
         <span class="pill" id="m-reg">音色编码器: 检测中</span>
         <span class="pill" id="m-asr">SenseVoice ASR: 检测中</span>
@@ -270,6 +271,7 @@
         <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
           <div>
             <label class="check-inline"><input type="checkbox" id="chk-mirror" checked /> 使用国内加速镜像 (hf-mirror.com)</label>
+            <label class="check-inline"><input type="checkbox" id="chk-rvc" checked /> 下载 RVC 低延迟引擎 (~157MB)</label>
             <label class="check-inline"><input type="checkbox" id="chk-reg" checked /> 包含音色编码器</label>
             <label class="check-inline"><input type="checkbox" id="chk-asr" checked /> 下载 SenseVoice ASR</label>
             <label class="check-inline"><input type="checkbox" id="chk-vad" checked /> 下载 Silero VAD</label>
@@ -291,8 +293,52 @@
           <button class="secondary small" id="btn-refresh-devices">刷新声卡</button>
         </div>
 
-        <label for="vc-voice">目标音色 (.a8voice，运行中切换即刻生效)</label>
-        <select id="vc-voice"></select>
+        <label for="vc-engine-mode">变声引擎</label>
+        <select id="vc-engine-mode">
+          <option value="cascaded">Audio8-TTS 零样本引擎 (.a8voice · 5秒即克隆)</option>
+          <option value="rvc">RVC v2 低延迟流式引擎 (.onnx · 100~300ms · SOLA)</option>
+        </select>
+
+        <div id="cascaded-voice-wrap">
+          <label for="vc-voice">目标音色 (.a8voice，运行中切换即刻生效)</label>
+          <select id="vc-voice"></select>
+        </div>
+
+        <div id="rvc-controls-wrap" style="display:none;">
+          <label for="vc-rvc-voice">RVC 目标音色 (.onnx，放入 voices/rvc 或在下方上传)</label>
+          <select id="vc-rvc-voice"></select>
+          <div class="row" style="margin-top:6px;">
+            <div>
+              <label for="rvc-pitch">变调半音 (<span id="rvc-pitch-val">0</span> st，男→女 +12)</label>
+              <input type="range" id="rvc-pitch" min="-12" max="12" step="1" value="0" style="padding:2px 0;" />
+            </div>
+            <div>
+              <label for="rvc-block-ms">分块时长 (ms)</label>
+              <select id="rvc-block-ms">
+                <option value="80">80ms (极速 GPU)</option>
+                <option value="120">120ms (低延迟 GPU)</option>
+                <option value="160" selected>160ms (均衡推荐)</option>
+                <option value="200">200ms (CPU 稳态)</option>
+                <option value="240">240ms (低配 CPU)</option>
+              </select>
+            </div>
+          </div>
+          <div class="row">
+            <div>
+              <label for="rvc-f0-method">F0 音高算法</label>
+              <select id="rvc-f0-method">
+                <option value="auto" selected>自动 (CPU→FCPE / GPU→RMVPE)</option>
+                <option value="fcpe">FCPE (极速高质)</option>
+                <option value="rmvpe">RMVPE (高精人声)</option>
+                <option value="dsp">DSP (零依赖离线)</option>
+              </select>
+            </div>
+            <div>
+              <label for="rvc-gate">静音门限 (<span id="rvc-gate-val">-48</span> dB)</label>
+              <input type="range" id="rvc-gate" min="-70" max="-20" step="2" value="-48" style="padding:2px 0;" />
+            </div>
+          </div>
+        </div>
 
         <div class="tabs" style="margin-top:10px;">
           <button class="tab-btn active" id="tab-local" type="button">本机声卡 / 虚拟麦克风（推荐）</button>
@@ -355,6 +401,7 @@
         <div class="tabs">
           <button class="tab-btn active" id="tab-voices-installed" type="button">已安装音色</button>
           <button class="tab-btn" id="tab-voices-builtins" type="button">内置开源音色库</button>
+          <button class="tab-btn" id="tab-voices-rvc" type="button">RVC 音色 (.onnx)</button>
         </div>
 
         <div class="tab-panel active" id="panel-voices-installed">
@@ -376,6 +423,17 @@
           <p class="sub" style="margin-top:8px;">
             全部内置音色均取材自高热度合规开源项目（VoxCPM / CosyVoice / Kokoro-82M / Kyutai / Qwen3-TTS / Edge0），离线内置即用。
           </p>
+        </div>
+
+        <div class="tab-panel" id="panel-voices-rvc">
+          <div id="rvc-voice-list" class="voice-list"></div>
+          <label for="import-rvc-file" style="margin-top:12px;">导入 RVC v2 音色模型 (.onnx，可使用 <code>training/rvc/export_onnx.py</code> 从 .pth 转换或训练)</label>
+          <input type="file" id="import-rvc-file" accept=".onnx" />
+          <div class="row">
+            <input type="text" id="import-rvc-name" placeholder="显示名称 (可选)" />
+            <input type="number" id="import-rvc-pitch" value="0" min="-24" max="24" placeholder="默认半音" />
+          </div>
+          <button id="btn-import-rvc" class="secondary">上传导入 RVC .onnx</button>
         </div>
       </div>
 
@@ -428,9 +486,18 @@
 
   <script>
     const logEl = document.getElementById("log");
+    const engineModeSelect = document.getElementById("vc-engine-mode");
     const voiceSelect = document.getElementById("vc-voice");
+    const rvcVoiceSelect = document.getElementById("vc-rvc-voice");
     const voiceListEl = document.getElementById("voice-list");
     const builtinVoiceListEl = document.getElementById("builtin-voice-list");
+    const rvcVoiceListEl = document.getElementById("rvc-voice-list");
+    const rvcPitchInput = document.getElementById("rvc-pitch");
+    const rvcPitchValEl = document.getElementById("rvc-pitch-val");
+    const rvcBlockSelect = document.getElementById("rvc-block-ms");
+    const rvcF0Select = document.getElementById("rvc-f0-method");
+    const rvcGateInput = document.getElementById("rvc-gate");
+    const rvcGateValEl = document.getElementById("rvc-gate-val");
     const localInSelect = document.getElementById("local-in-dev");
     const localOutSelect = document.getElementById("local-out-dev");
     const localMetricsEl = document.getElementById("local-metrics");
@@ -513,14 +580,66 @@
     document.getElementById("tab-local").onclick = () => setTab("local");
     document.getElementById("tab-web").onclick = () => setTab("web");
 
+    function getEngineMode() {
+      return engineModeSelect ? engineModeSelect.value : "cascaded";
+    }
+
+    function getActiveVoiceSelection() {
+      return getEngineMode() === "rvc" ? rvcVoiceSelect.value : voiceSelect.value;
+    }
+
+    function getRvcParamsPayload() {
+      return {
+        f0_up_key: parseFloat(rvcPitchInput.value || "0"),
+        block_ms: parseInt(rvcBlockSelect.value || "160", 10),
+        f0_method: rvcF0Select.value || "auto",
+        noise_gate_db: parseFloat(rvcGateInput.value || "-48")
+      };
+    }
+
+    function syncEngineModeUI() {
+      const isRvc = getEngineMode() === "rvc";
+      document.getElementById("cascaded-voice-wrap").style.display = isRvc ? "none" : "block";
+      document.getElementById("rvc-controls-wrap").style.display = isRvc ? "block" : "none";
+    }
+    engineModeSelect.onchange = syncEngineModeUI;
+
+    async function pushLiveRvcParams() {
+      const params = getRvcParamsPayload();
+      rvcPitchValEl.textContent = String(params.f0_up_key);
+      rvcGateValEl.textContent = String(params.noise_gate_db);
+      if (localRunning && getEngineMode() === "rvc") {
+        try {
+          const res = await fetch("/api/live/rvc-params", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(params)
+          });
+          await parseApiResponse(res);
+        } catch (_e) {}
+      }
+      if (ws && ws.readyState === WebSocket.OPEN && getEngineMode() === "rvc") {
+        ws.send(JSON.stringify({ type: "rvc_params", ...params }));
+      }
+    }
+    rvcPitchInput.oninput = () => { rvcPitchValEl.textContent = rvcPitchInput.value; };
+    rvcPitchInput.onchange = pushLiveRvcParams;
+    rvcGateInput.oninput = () => { rvcGateValEl.textContent = rvcGateInput.value; };
+    rvcGateInput.onchange = pushLiveRvcParams;
+    rvcBlockSelect.onchange = pushLiveRvcParams;
+    rvcF0Select.onchange = pushLiveRvcParams;
+
     function setVoiceTab(mode) {
       document.getElementById("tab-voices-installed").classList.toggle("active", mode === "installed");
       document.getElementById("tab-voices-builtins").classList.toggle("active", mode === "builtins");
+      document.getElementById("tab-voices-rvc").classList.toggle("active", mode === "rvc");
       document.getElementById("panel-voices-installed").classList.toggle("active", mode === "installed");
       document.getElementById("panel-voices-builtins").classList.toggle("active", mode === "builtins");
+      document.getElementById("panel-voices-rvc").classList.toggle("active", mode === "rvc");
     }
     document.getElementById("tab-voices-installed").onclick = () => setVoiceTab("installed");
     document.getElementById("tab-voices-builtins").onclick = () => setVoiceTab("builtins");
+    document.getElementById("tab-voices-rvc").onclick = () => setVoiceTab("rvc");
 
     document.getElementById("builtin-filter-bar").addEventListener("click", (ev) => {
       const btn = ev.target.closest(".filter-btn");
@@ -634,6 +753,12 @@
         const data = parsed.data;
         const m = data.models;
         const dl = data.download;
+        if (m.rvc) {
+          const rvcLabel = m.rvc.base_ready
+            ? `RVC 基础 (${m.rvc.active_f0_backend}, ${m.rvc.voice_count}音色)`
+            : "RVC 基础模型";
+          updatePill("m-rvc", rvcLabel, m.rvc.base_ready, true);
+        }
         updatePill("m-audio8", "Audio8-0.1B ONNX", m.audio8_onnx.ready);
         updatePill("m-reg", "音色编码器", m.registration.ready, true);
         updatePill("m-asr", `ASR (${m.asr.backend})`, m.asr.ready);
@@ -682,6 +807,7 @@
         include_registration: document.getElementById("chk-reg").checked,
         asr_sensevoice: document.getElementById("chk-asr").checked,
         silero_vad: document.getElementById("chk-vad").checked,
+        rvc_base: document.getElementById("chk-rvc").checked,
         use_mirror: document.getElementById("chk-mirror").checked
       };
       log("开始后台下载模型...");
@@ -977,7 +1103,93 @@
         log("刷新音色列表异常: " + e);
       }
     }
-    document.getElementById("btn-refresh-voices").onclick = refreshVoices;
+    async function refreshRvcVoices() {
+      try {
+        const res = await fetch("/api/rvc/voices");
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok || !parsed.data) return;
+        const voices = parsed.data.voices || [];
+        document.getElementById("tab-voices-rvc").textContent = `RVC 音色 (${voices.length})`;
+        const prev = rvcVoiceSelect.value;
+        rvcVoiceSelect.innerHTML = "";
+        rvcVoiceListEl.innerHTML = "";
+        if (!voices.length) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "暂无 RVC .onnx 音色（请在下方「RVC 音色」标签上传）";
+          rvcVoiceSelect.appendChild(opt);
+          const empty = document.createElement("p");
+          empty.className = "sub";
+          empty.textContent = "暂无已导入的 RVC .onnx 模型，可在下方上传，或使用 training/rvc/train_rvc.py 训练并导出。";
+          rvcVoiceListEl.appendChild(empty);
+          return;
+        }
+        for (const v of voices) {
+          const mb = ((v.size_bytes || 0) / (1024 * 1024)).toFixed(1);
+          const opt = document.createElement("option");
+          opt.value = v.voice_id;
+          opt.textContent = `${v.name} [${v.version} · ${v.sample_rate}Hz] (${v.voice_id}, ${mb}MB)`;
+          if (v.voice_id === prev) opt.selected = true;
+          rvcVoiceSelect.appendChild(opt);
+
+          const row = document.createElement("div");
+          row.className = "voice-item";
+          const info = document.createElement("div");
+          const title = document.createElement("strong");
+          title.textContent = v.name;
+          const vidSpan = document.createElement("span");
+          vidSpan.className = "sub";
+          vidSpan.textContent = ` (${v.voice_id})`;
+          const meta = document.createElement("div");
+          meta.className = "sub";
+          meta.textContent = `RVC ${v.version} · ${v.sample_rate}Hz · 默认变调 ${v.default_f0_up_key || 0}st · ${mb} MB`;
+          info.appendChild(title);
+          info.appendChild(vidSpan);
+          info.appendChild(meta);
+
+          const actions = document.createElement("div");
+          actions.className = "voice-actions";
+          const useBtn = document.createElement("button");
+          useBtn.textContent = "选用";
+          useBtn.className = "secondary small";
+          useBtn.onclick = () => {
+            engineModeSelect.value = "rvc";
+            syncEngineModeUI();
+            rvcVoiceSelect.value = v.voice_id;
+            if (typeof v.default_f0_up_key === "number") {
+              rvcPitchInput.value = String(v.default_f0_up_key);
+              rvcPitchValEl.textContent = String(v.default_f0_up_key);
+            }
+            rvcVoiceSelect.dispatchEvent(new Event("change"));
+            log(`已切换至 RVC 音色: ${v.name} (${v.voice_id})`);
+          };
+          const delBtn = document.createElement("button");
+          delBtn.textContent = "删除";
+          delBtn.className = "danger small";
+          delBtn.onclick = async () => {
+            try {
+              const dRes = await fetch(`/api/rvc/voices/${encodeURIComponent(v.voice_id)}`, { method: "DELETE" });
+              const dParsed = await parseApiResponse(dRes);
+              if (!dParsed.ok) { log(`删除 RVC 音色失败: ${dParsed.detail}`); return; }
+              log(`已删除 RVC 音色: ${v.voice_id}`);
+              await refreshRvcVoices();
+              await refreshModels();
+            } catch (e) {
+              log(`删除 RVC 音色异常: ${e}`);
+            }
+          };
+          actions.appendChild(useBtn);
+          actions.appendChild(delBtn);
+          row.appendChild(info);
+          row.appendChild(actions);
+          rvcVoiceListEl.appendChild(row);
+        }
+      } catch (e) {
+        log("刷新 RVC 音色列表异常: " + e);
+      }
+    }
+
+    document.getElementById("btn-refresh-voices").onclick = () => { refreshVoices(); refreshRvcVoices(); };
     document.getElementById("btn-install-all-builtins").onclick = () => installBuiltins(null, false);
 
     // Local live voice conversion control
@@ -993,10 +1205,15 @@
         btnLocalFlush.disabled = !localRunning;
 
         if (st.running) {
-          let line = `运行中 · 音色: ${st.voice_id} · 采样率: ${st.active_input_sample_rate}Hz → ${st.active_output_sample_rate}Hz · 缓冲: ${st.buffered_ms}ms`;
+          const modeLabel = st.engine_mode === "rvc" ? "RVC" : "Audio8";
+          let line = `运行中 [${modeLabel}] · 音色: ${st.voice_id} · 采样率: ${st.active_input_sample_rate}Hz → ${st.active_output_sample_rate}Hz · 缓冲: ${st.buffered_ms}ms`;
           if (st.last_metrics) {
             const m = st.last_metrics;
-            line += ` | ASR ${m.asr_ms}ms · Prefill ${m.prefill_ms}ms (${m.cache_hit ? "命中缓存" : "冷启动"}) · TTFA ${m.ttfa_ms}ms`;
+            if (st.engine_mode === "rvc") {
+              line += ` | 单块推理 ${m.prefill_ms}ms · 估算延迟 ${m.ttfa_ms}ms`;
+            } else {
+              line += ` | ASR ${m.asr_ms}ms · Prefill ${m.prefill_ms}ms (${m.cache_hit ? "命中缓存" : "冷启动"}) · TTFA ${m.ttfa_ms}ms`;
+            }
           }
           if (st.last_transcript) {
             line += `\n最近识别: "${st.last_transcript}"`;
@@ -1029,19 +1246,28 @@
     }
 
     btnLocalStart.onclick = async () => {
-      const voiceId = voiceSelect.value;
-      if (!voiceId) { alert("请先选择或制作一个 .a8voice 音色文件"); return; }
+      const mode = getEngineMode();
+      const voiceId = getActiveVoiceSelection();
+      if (!voiceId) {
+        alert(mode === "rvc" ? "请先在「RVC 音色 (.onnx)」标签上传一个 .onnx 音色模型" : "请先选择或制作一个 .a8voice 音色文件");
+        return;
+      }
       btnLocalStart.disabled = true;
       localMetricsEl.textContent = "正在加载模型并打开声卡，请稍候...";
       try {
+        const body = {
+          voice_id: voiceId,
+          engine_mode: mode,
+          input_device: localInSelect.value,
+          output_device: localOutSelect.value
+        };
+        if (mode === "rvc") {
+          Object.assign(body, getRvcParamsPayload());
+        }
         const res = await fetch("/api/live/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            voice_id: voiceId,
-            input_device: localInSelect.value,
-            output_device: localOutSelect.value
-          })
+          body: JSON.stringify(body)
         });
         const parsed = await parseApiResponse(res);
         if (!parsed.ok || !parsed.data) {
@@ -1073,8 +1299,7 @@
     };
 
     // Hot-switch voice in whichever mode is active
-    voiceSelect.onchange = async () => {
-      const vid = voiceSelect.value;
+    async function handleVoiceChange(vid) {
       if (!vid) return;
       if (localRunning) {
         try {
@@ -1098,7 +1323,9 @@
         wsReadyForAudio = false;
         ws.send(JSON.stringify({ type: "set_voice", voice_id: vid }));
       }
-    };
+    }
+    voiceSelect.onchange = () => handleVoiceChange(voiceSelect.value);
+    rvcVoiceSelect.onchange = () => handleVoiceChange(rvcVoiceSelect.value);
 
     // Browser WebSocket VC + TTS playback
     function playPcm16(arrayBuffer, sampleRate) {
@@ -1131,8 +1358,12 @@
     }
 
     btnStart.onclick = async () => {
-      const voiceId = voiceSelect.value;
-      if (!voiceId) { alert("请先选择或制作一个 .a8voice 音色文件"); return; }
+      const mode = getEngineMode();
+      const voiceId = getActiveVoiceSelection();
+      if (!voiceId) {
+        alert(mode === "rvc" ? "请先在「RVC 音色 (.onnx)」标签上传一个 .onnx 音色模型" : "请先选择或制作一个 .a8voice 音色文件");
+        return;
+      }
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         const msg = "浏览器麦克风 API 不可用：请通过 http://127.0.0.1、http://localhost 或 https:// 访问，或切换至「本机声卡」模式。";
         log(msg);
@@ -1179,7 +1410,8 @@
 
       metricsEl.textContent = "状态：正在连接 WebSocket 并加载模型...";
       const proto = location.protocol === "https:" ? "wss" : "ws";
-      const socket = new WebSocket(`${proto}://${location.host}/ws/vc`);
+      const wsMode = getEngineMode();
+      const socket = new WebSocket(`${proto}://${location.host}/ws/vc?mode=${encodeURIComponent(wsMode)}`);
       socket.binaryType = "arraybuffer";
       ws = socket;
 
@@ -1212,21 +1444,30 @@
         if (msg.type === "ready") {
           outSampleRate = msg.output_sample_rate || 44100;
           metricsEl.textContent = `状态：正在预热音色 (${voiceId})...`;
-          socket.send(JSON.stringify({
+          const cfgPayload = {
             type: "config",
             voice_id: voiceId,
             input_sample_rate: audioCtx ? audioCtx.sampleRate : 16000
-          }));
+          };
+          if (wsMode === "rvc") {
+            Object.assign(cfgPayload, getRvcParamsPayload());
+          }
+          socket.send(JSON.stringify(cfgPayload));
         } else if (msg.type === "voice_changed") {
+          if (msg.output_sample_rate) outSampleRate = msg.output_sample_rate;
           wsReadyForAudio = true;
           btnFlush.disabled = false;
-          metricsEl.textContent = `状态：实时连接中 (音色: ${msg.voice_id}, 采样率: ${audioCtx ? audioCtx.sampleRate : 16000}Hz → ${outSampleRate}Hz)`;
-          log(`浏览器实时变声已就绪，音色: ${msg.voice_id} (预热 ${msg.warm_ms}ms)`);
+          metricsEl.textContent = `状态：实时连接中 [${msg.mode || wsMode}] (音色: ${msg.voice_id}, 采样率: ${audioCtx ? audioCtx.sampleRate : 16000}Hz → ${outSampleRate}Hz)`;
+          log(`浏览器实时变声已就绪 [${msg.mode || wsMode}]，音色: ${msg.voice_id} (预热 ${msg.warm_ms}ms)`);
         } else if (msg.type === "transcript") {
           log(`[WebSocket 识别 ${msg.asr_ms}ms] "${msg.text}"`);
         } else if (msg.type === "metrics") {
-          metricsEl.textContent = `ASR: ${msg.asr_ms}ms | Prefill: ${msg.prefill_ms}ms (${msg.cache_hit ? "命中缓存" : "冷启动"}) | TTFA: ${msg.ttfa_ms}ms`;
-          refreshHealth();
+          if (msg.mode === "rvc") {
+            metricsEl.textContent = `[RVC] 单块计算: ${msg.prefill_ms}ms | 估算总延迟: ${msg.ttfa_ms}ms | 丢弃帧: ${msg.dropped_segments}`;
+          } else {
+            metricsEl.textContent = `ASR: ${msg.asr_ms}ms | Prefill: ${msg.prefill_ms}ms (${msg.cache_hit ? "命中缓存" : "冷启动"}) | TTFA: ${msg.ttfa_ms}ms`;
+            refreshHealth();
+          }
         } else if (msg.type === "error") {
           lastWsError = msg.message || "未知服务端错误";
           log(`WebSocket 错误: ${lastWsError}`);
@@ -1340,11 +1581,35 @@
       }
     };
 
+    document.getElementById("btn-import-rvc").onclick = async () => {
+      const file = document.getElementById("import-rvc-file").files[0];
+      if (!file) { alert("请先选择一个 RVC .onnx 音色文件"); return; }
+      const form = new FormData();
+      form.append("file", file);
+      form.append("name", document.getElementById("import-rvc-name").value.trim());
+      form.append("default_f0_up_key", document.getElementById("import-rvc-pitch").value || "0");
+      form.append("overwrite", "true");
+      log(`正在校验并导入 RVC 音色: ${file.name}...`);
+      try {
+        const res = await fetch("/api/rvc/voices/import", { method: "POST", body: form });
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok || !parsed.data) { log("导入 RVC 音色失败: " + parsed.detail); return; }
+        const v = parsed.data.voice;
+        log(`已导入 RVC 音色: ${v.voice_id} (${v.version}, ${v.sample_rate}Hz)`);
+        await refreshRvcVoices();
+        await refreshModels();
+      } catch (e) {
+        log("导入 RVC 音色异常: " + e);
+      }
+    };
+
     // Initial boot
+    syncEngineModeUI();
     refreshHealth();
     refreshModels();
     refreshDevices();
     refreshVoices();
+    refreshRvcVoices();
     pollLocalStatus();
     setInterval(() => {
       pollLocalStatus();

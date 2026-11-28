@@ -128,7 +128,10 @@ def check_ws_vc_error_handling(ctx: LintContext) -> list[LintFinding]:
     segment = ast.get_source_segment(text, fn) or ""
     findings: list[LintFinding] = []
 
-    if not re.search(r"try:\s*\n\s*engine\s*=\s*await\s+asyncio\.to_thread\(srv_state\.create_vc_engine\)", segment):
+    if not re.search(
+        r"try:\s*\n(?:\s*if[^\n]*\n)?\s*engine\s*=\s*await\s+asyncio\.to_thread\(\s*srv_state\.create_vc_engine\b",
+        segment,
+    ):
         findings.append(
             LintFinding(
                 rule_id="API003",

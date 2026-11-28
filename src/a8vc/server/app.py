@@ -35,9 +35,10 @@ from a8vc.audio.device import LocalAudioBridge, list_audio_devices
 from a8vc.audio.io import float32_to_pcm16, pcm16_to_float32
 from a8vc.audio.vad import SpeechSegmenter, create_vad
 from a8vc.config import AppConfig
-from a8vc.engine.base import VCOutputEvent
+from a8vc.engine.base import VCOutputEvent, VoiceConversionEngine
 from a8vc.engine.cascaded import CascadedVCEngine, RealtimeVCWorker, get_process_rss_mb
 from a8vc.engine.live_session import LocalLiveSessionManager
+from a8vc.engine.rvc import RVCVCEngine, StreamingRVCWorker
 from a8vc.models_manager import HF_MIRROR_ENDPOINT, ModelDownloadManager
 from a8vc.paths import (
     get_data_dir,
@@ -49,6 +50,8 @@ from a8vc.paths import (
 )
 from a8vc.runtime.audio8_onnx import Audio8OnnxRuntime, SynthesizerBackend
 from a8vc.runtime.providers import probe_provider_info
+from a8vc.rvc.runtime import RVCRuntime
+from a8vc.rvc.voices import RVCVoiceStore
 from a8vc.voices.catalog import (
     ensure_builtins_seeded,
     install_builtin_voices,
@@ -81,6 +84,26 @@ class LiveStartRequest(BaseModel):
     voice_id: str = Field(..., min_length=1, max_length=64)
     input_device: str | int | None = ""
     output_device: str | int | None = ""
+    engine_mode: str | None = None
+    f0_up_key: float | None = Field(default=None, ge=-24.0, le=24.0)
+    block_ms: int | None = Field(default=None, ge=40, le=500)
+    extra_context_ms: int | None = Field(default=None, ge=80, le=1200)
+    crossfade_ms: int | None = Field(default=None, ge=10, le=100)
+    noise_gate_db: float | None = Field(default=None, ge=-90.0, le=0.0)
+    rms_mix_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    f0_method: str | None = None
+
+
+class LiveRVCParamsRequest(BaseModel):
+    f0_up_key: float | None = Field(default=None, ge=-24.0, le=24.0)
+    block_ms: int | None = Field(default=None, ge=40, le=500)
+    extra_context_ms: int | None = Field(default=None, ge=80, le=1200)
+    vocoder_context_ms: int | None = Field(default=None, ge=0, le=400)
+    crossfade_ms: int | None = Field(default=None, ge=10, le=100)
+    sola_search_ms: int | None = Field(default=None, ge=0, le=30)
+    noise_gate_db: float | None = Field(default=None, ge=-90.0, le=0.0)
+    rms_mix_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    f0_method: str | None = None
 
 
 class LiveSwitchVoiceRequest(BaseModel):
@@ -92,12 +115,14 @@ class ModelDownloadRequest(BaseModel):
     include_registration: bool = True
     asr_sensevoice: bool = True
     silero_vad: bool = True
+    rvc_base: bool = False
+    rvc_hq: bool = False
     use_mirror: bool = False
     hf_endpoint: str | None = None
 
 
 class OpenDirRequest(BaseModel):
-    target: str = Field(default="data", pattern="^(data|voices|models|logs)$")
+    target: str = Field(default="data", pattern="^(data|voices|rvc_voices|models|logs)$")
 
 
 class InstallBuiltinsRequest(BaseModel):
@@ -123,7 +148,9 @@ class ServerState:
         cfg: AppConfig,
         *,
         library: VoiceLibrary | None = None,
+        rvc_library: RVCVoiceStore | None = None,
         synthesizer: SynthesizerBackend | None = None,
+        rvc_runtime: RVCRuntime | None = None,
         asr: ASRBackend | None = None,
         enroller: VoiceEnroller | None = None,
         desktop_mode: bool = False,
@@ -136,7 +163,9 @@ class ServerState:
         else:
             self.library = VoiceLibrary(cfg.paths.voices_dir)
             ensure_builtins_seeded(self.library)
+        self.rvc_library = rvc_library or RVCVoiceStore(cfg.paths.rvc_voices_dir)
         self._synthesizer = synthesizer
+        self._rvc_runtime = rvc_runtime
         self._asr = asr
         self.enroller = enroller or VoiceEnroller(
             cfg.paths.model_dir,
@@ -148,14 +177,22 @@ class ServerState:
         self._init_lock = threading.Lock()
         self.live_session = LocalLiveSessionManager(
             cfg,
-            create_engine=lambda _vid: self.create_vc_engine(load_voice=False),
-            load_voice=self.library.load,
+            create_engine=lambda _vid, engine_mode=None: self.create_vc_engine(
+                load_voice=False, engine_mode=engine_mode
+            ),
+            load_voice=self.load_voice_for_mode,
             on_voice_active=self._set_active_voice_internal,
             bridge_factory=bridge_factory,
         )
 
     def _set_active_voice_internal(self, voice_id: str) -> None:
         self._active_voice_id = voice_id
+
+    def load_voice_for_mode(self, voice_id: str, *, engine_mode: str | None = None) -> Any:
+        mode = (engine_mode or self.cfg.engine.mode or "cascaded").strip().lower()
+        if mode == "rvc":
+            return self.rvc_library.load(voice_id)
+        return self.library.load(voice_id)
 
     def get_synthesizer(self) -> SynthesizerBackend:
         if self._synthesizer is None:
@@ -166,6 +203,17 @@ class ServerState:
                     )
         return self._synthesizer
 
+    def get_rvc_runtime(self) -> RVCRuntime:
+        if self._rvc_runtime is None:
+            with self._init_lock:
+                if self._rvc_runtime is None:
+                    self._rvc_runtime = RVCRuntime(
+                        self.cfg.paths.rvc_model_dir,
+                        self.cfg.rvc,
+                        self.cfg.runtime,
+                    )
+        return self._rvc_runtime
+
     def get_asr(self) -> ASRBackend:
         if self._asr is None:
             with self._init_lock:
@@ -174,8 +222,25 @@ class ServerState:
         return self._asr
 
     def create_vc_engine(
-        self, voice_id: str | None = None, *, load_voice: bool = True
-    ) -> CascadedVCEngine:
+        self,
+        voice_id: str | None = None,
+        *,
+        load_voice: bool = True,
+        engine_mode: str | None = None,
+    ) -> VoiceConversionEngine:
+        mode = (engine_mode or self.cfg.engine.mode or "cascaded").strip().lower()
+        if mode == "rvc":
+            engine: VoiceConversionEngine = RVCVCEngine(
+                runtime=self.get_rvc_runtime(),
+                cfg=self.cfg.rvc,
+            )
+            if load_voice:
+                target_vid = voice_id or self._active_voice_id
+                if target_vid and self.rvc_library.exists(target_vid):
+                    pack = self.rvc_library.load(target_vid)
+                    engine.set_voice(pack, warm=True)
+            return engine
+
         vad = create_vad(self.cfg.vad, self.cfg.paths.vad_model_path)
         segmenter = SpeechSegmenter(
             vad=vad,
@@ -211,6 +276,12 @@ class ServerState:
             except Exception:
                 pass
             self._synthesizer = None
+        if self._rvc_runtime is not None:
+            try:
+                self._rvc_runtime.close()
+            except Exception:
+                pass
+            self._rvc_runtime = None
         if self._asr is not None:
             try:
                 self._asr.close()
@@ -349,6 +420,9 @@ def create_app(
             "runtime_plan": runtime_plan,
             "active_voice_id": srv_state.active_voice_id,
             "voice_count": len(srv_state.library.list_voices()),
+            "rvc_voice_count": len(srv_state.rvc_library.list_voices()),
+            "rvc_loaded": srv_state._rvc_runtime is not None,
+            "rvc_config": srv_state.cfg.rvc.model_dump(mode="json"),
             "registration": srv_state.enroller.status(),
             "prefix_cache": srv_state._synthesizer.cache_stats() if synth_loaded else None,
             "models": models_snapshot["models"],
@@ -395,6 +469,7 @@ def create_app(
         mapping = {
             "data": data_dir,
             "voices": srv_state.library.root,
+            "rvc_voices": srv_state.rvc_library.root,
             "models": Path(srv_state.cfg.paths.model_dir).parent,
             "logs": get_logs_dir(desktop=srv_state.desktop_mode),
         }
@@ -420,6 +495,8 @@ def create_app(
                 include_registration=req.include_registration,
                 asr_sensevoice=req.asr_sensevoice,
                 silero_vad=req.silero_vad,
+                rvc_base=req.rvc_base,
+                rvc_hq=req.rvc_hq,
                 hf_endpoint=endpoint,
             )
         except RuntimeError as exc:
@@ -456,17 +533,35 @@ def create_app(
 
     @app.post("/api/live/start")
     async def live_start(req: LiveStartRequest) -> dict[str, Any]:
-        if not srv_state.library.exists(req.voice_id):
+        mode = (req.engine_mode or srv_state.cfg.engine.mode or "cascaded").strip().lower()
+        if mode == "rvc":
+            if not srv_state.rvc_library.exists(req.voice_id):
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"RVC 音色 {req.voice_id!r} 不存在，请先导入 .onnx 音色模型。",
+                )
+        elif not srv_state.library.exists(req.voice_id):
             raise HTTPException(
                 status_code=404,
                 detail=f"音色 {req.voice_id!r} 不存在，请先选择或安装音色。",
             )
+        rvc_params = {
+            "f0_up_key": req.f0_up_key,
+            "block_ms": req.block_ms,
+            "extra_context_ms": req.extra_context_ms,
+            "crossfade_ms": req.crossfade_ms,
+            "noise_gate_db": req.noise_gate_db,
+            "rms_mix_rate": req.rms_mix_rate,
+            "f0_method": req.f0_method,
+        }
         try:
             return await asyncio.to_thread(
                 srv_state.live_session.start,
                 voice_id=req.voice_id,
                 input_device=req.input_device,
                 output_device=req.output_device,
+                engine_mode=mode,
+                rvc_params=rvc_params,
             )
         except FileNotFoundError as exc:
             logger.warning("live_start missing required file: %s", exc)
@@ -481,6 +576,74 @@ def create_app(
             raise HTTPException(
                 status_code=500, detail=f"{type(exc).__name__}: {exc}"
             ) from exc
+
+    @app.post("/api/live/rvc-params")
+    async def live_update_rvc_params(req: LiveRVCParamsRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                srv_state.live_session.update_rvc_params,
+                **req.model_dump(exclude_none=True),
+            )
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/rvc/voices")
+    async def list_rvc_voices() -> dict[str, Any]:
+        return {
+            "voices": srv_state.rvc_library.list_voices(),
+            "rvc_voices_dir": str(srv_state.rvc_library.root),
+        }
+
+    @app.post("/api/rvc/voices/import")
+    async def import_rvc_voice(
+        file: Annotated[UploadFile, File(...)],
+        voice_id: Annotated[str, Form()] = "",
+        name: Annotated[str, Form()] = "",
+        description: Annotated[str, Form()] = "",
+        sample_rate: Annotated[int, Form()] = 0,
+        default_f0_up_key: Annotated[float, Form()] = 0.0,
+        overwrite: Annotated[bool, Form()] = False,
+    ) -> dict[str, Any]:
+        raw = await file.read()
+        try:
+            pack = await asyncio.to_thread(
+                srv_state.rvc_library.import_onnx_bytes,
+                raw,
+                filename=file.filename or "voice.onnx",
+                voice_id=voice_id.strip() or None,
+                name=name.strip() or None,
+                description=description,
+                sample_rate=sample_rate if sample_rate > 0 else None,
+                default_f0_up_key=default_f0_up_key,
+                overwrite=overwrite,
+            )
+        except FileExistsError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("import_rvc_voice failed for filename=%r", file.filename)
+            raise HTTPException(
+                status_code=400, detail=f"无效的 RVC ONNX 模型: {exc}"
+            ) from exc
+        return {
+            "status": "imported",
+            "voice": pack.metadata.model_dump(mode="json"),
+        }
+
+    @app.delete("/api/rvc/voices/{voice_id}")
+    async def delete_rvc_voice(voice_id: str) -> JSONResponse:
+        try:
+            deleted = srv_state.rvc_library.delete(voice_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"RVC voice {voice_id!r} not found")
+        return JSONResponse({"status": "deleted", "voice_id": voice_id})
 
     @app.post("/api/live/stop")
     async def live_stop() -> dict[str, Any]:
@@ -785,8 +948,14 @@ def create_app(
             if not loop.is_closed():
                 loop.call_soon_threadsafe(out_queue.put_nowait, item)
 
+        explicit_mode = (websocket.query_params.get("mode") or "").strip().lower()
         try:
-            engine = await asyncio.to_thread(srv_state.create_vc_engine)
+            if explicit_mode:
+                engine = await asyncio.to_thread(
+                    srv_state.create_vc_engine, engine_mode=explicit_mode
+                )
+            else:
+                engine = await asyncio.to_thread(srv_state.create_vc_engine)
         except Exception as exc:
             logger.exception("WebSocket /ws/vc engine initialization failed")
             try:
@@ -816,6 +985,7 @@ def create_app(
                 _enqueue(
                     {
                         "type": "metrics",
+                        "mode": engine.mode,
                         "voice_id": event.voice_id,
                         "asr_ms": event.asr_ms,
                         "prefill_ms": event.prefill_ms,
@@ -828,12 +998,20 @@ def create_app(
         def _on_error(exc: Exception) -> None:
             _enqueue({"type": "error", "message": f"{type(exc).__name__}: {exc}"})
 
-        worker = RealtimeVCWorker(
-            engine,
-            _on_event,
-            max_pending_segments=srv_state.cfg.engine.max_pending_segments,
-            on_error=_on_error,
-        )
+        worker: RealtimeVCWorker | StreamingRVCWorker
+        if isinstance(engine, RVCVCEngine):
+            worker = StreamingRVCWorker(
+                engine,
+                _on_event,
+                on_error=_on_error,
+            )
+        else:
+            worker = RealtimeVCWorker(
+                engine,  # type: ignore[arg-type]
+                _on_event,
+                max_pending_segments=srv_state.cfg.engine.max_pending_segments,
+                on_error=_on_error,
+            )
         worker.start()
 
         async def _sender() -> None:
@@ -904,17 +1082,40 @@ def create_app(
                                 {"type": "error", "message": "Invalid input_sample_rate"}
                             )
                             continue
+                    if isinstance(engine, RVCVCEngine):
+                        rvc_keys = (
+                            "f0_up_key",
+                            "block_ms",
+                            "extra_context_ms",
+                            "vocoder_context_ms",
+                            "crossfade_ms",
+                            "sola_search_ms",
+                            "noise_gate_db",
+                            "rms_mix_rate",
+                            "f0_method",
+                        )
+                        rvc_updates = {k: cmd[k] for k in rvc_keys if k in cmd and cmd[k] is not None}
+                        if rvc_updates:
+                            try:
+                                await asyncio.to_thread(engine.update_params, **rvc_updates)
+                            except Exception as exc:
+                                await websocket.send_json(
+                                    {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
+                                )
+                                continue
                     vid = cmd.get("voice_id")
                     if vid:
                         try:
-                            pack = srv_state.library.load(str(vid))
+                            pack = srv_state.load_voice_for_mode(str(vid), engine_mode=engine.mode)
                             engine.cancel()
                             warm_ms = await asyncio.to_thread(engine.set_voice, pack, warm=True)
                             srv_state.active_voice_id = pack.voice_id
                             await websocket.send_json(
                                 {
                                     "type": "voice_changed",
+                                    "mode": engine.mode,
                                     "voice_id": pack.voice_id,
+                                    "output_sample_rate": engine.output_sample_rate,
                                     "warm_ms": round(warm_ms, 2),
                                 }
                             )
@@ -923,6 +1124,31 @@ def create_app(
                             await websocket.send_json(
                                 {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
                             )
+                elif action == "rvc_params":
+                    if not isinstance(engine, RVCVCEngine):
+                        await websocket.send_json(
+                            {"type": "error", "message": "rvc_params is only supported in RVC mode"}
+                        )
+                        continue
+                    try:
+                        rvc_keys = (
+                            "f0_up_key",
+                            "block_ms",
+                            "extra_context_ms",
+                            "vocoder_context_ms",
+                            "crossfade_ms",
+                            "sola_search_ms",
+                            "noise_gate_db",
+                            "rms_mix_rate",
+                            "f0_method",
+                        )
+                        updates = {k: cmd[k] for k in rvc_keys if k in cmd and cmd[k] is not None}
+                        updated = await asyncio.to_thread(engine.update_params, **updates)
+                        await websocket.send_json({"type": "rvc_params_updated", "params": updated})
+                    except Exception as exc:
+                        await websocket.send_json(
+                            {"type": "error", "message": f"{type(exc).__name__}: {exc}"}
+                        )
                 elif action == "flush":
                     try:
                         worker.flush()

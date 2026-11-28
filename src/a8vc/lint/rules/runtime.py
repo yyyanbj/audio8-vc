@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import re
 import tomllib
 
 from a8vc.lint.core import LintContext, LintFinding, register_rule
@@ -326,3 +327,118 @@ def check_low_latency_runtime_invariants(ctx: LintContext) -> list[LintFinding]:
             )
 
     return findings
+
+
+@register_rule(
+    rule_id="RT005",
+    title="Pure-ONNX RVC v2 streaming runtime invariants",
+    category="runtime",
+    description=(
+        "Ensures src/a8vc/rvc/ and src/a8vc/engine/rvc.py remain strictly PyTorch-free, "
+        "preserve exact HTK (RMVPE) and Slaney (FCPE) mel filterbank contracts, keep "
+        "SOLA overlap-add stitching + skip_head vocoder slicing, and route INT8/q8 RVC "
+        "encoders to CPU on GPU providers to prevent DirectML/CUDA MatMulInteger stalls."
+    ),
+    history=(
+        "Introduced with Route A dual-engine RVC v2 support: passing Slaney mel to RMVPE "
+        "previously produced a 158.8 Hz pitch error on a 220 Hz tone, and shipping torch "
+        "would bloat the Windows installer by >2 GB."
+    ),
+)
+def check_rvc_pure_onnx_invariants(ctx: LintContext) -> list[LintFinding]:
+    findings: list[LintFinding] = []
+
+    # 1. Zero PyTorch imports anywhere under src/a8vc/rvc/ or src/a8vc/engine/rvc.py
+    rvc_rels = list(ctx.glob("src/a8vc/rvc/*.py"))
+    if ctx.exists("src/a8vc/engine/rvc.py"):
+        rvc_rels.append("src/a8vc/engine/rvc.py")
+
+    if not rvc_rels:
+        findings.append(
+            LintFinding(
+                rule_id="RT005",
+                path="src/a8vc/rvc",
+                message="Pure-ONNX RVC runtime modules not found under src/a8vc/rvc/.",
+            )
+        )
+        return findings
+
+    torch_import_re = re.compile(r"^\s*(?:import|from)\s+torch\b", re.MULTILINE)
+    for rel in rvc_rels:
+        text = ctx.read_text(rel) or ""
+        if torch_import_re.search(text):
+            findings.append(
+                LintFinding(
+                    rule_id="RT005",
+                    path=rel,
+                    message="End-user RVC runtime must NOT import torch (keep pure ONNX Runtime).",
+                    hint="Keep PyTorch code exclusively under training/rvc/.",
+                )
+            )
+
+    # 2. Verify exact mel filterbank contracts for FCPE (Slaney) and RMVPE (HTK)
+    f0_rel = "src/a8vc/rvc/f0.py"
+    f0_text = ctx.read_text(f0_rel)
+    if f0_text is not None:
+        if "htk=False" not in f0_text:
+            findings.append(
+                LintFinding(
+                    rule_id="RT005",
+                    path=f0_rel,
+                    message="FCPEOnnxF0 must use Slaney mel scale (`htk=False`) to preserve exact pitch tracking.",
+                )
+            )
+        if "htk=True" not in f0_text:
+            findings.append(
+                LintFinding(
+                    rule_id="RT005",
+                    path=f0_rel,
+                    message="RMVPEOnnxF0 must use HTK mel scale (`htk=True`, fmin=30.0) to avoid pitch distortion.",
+                )
+            )
+
+    # 3. Verify SOLA stitcher + skip_head vocoder slicing + INT8 CPU routing
+    rt_rel = "src/a8vc/rvc/runtime.py"
+    rt_text = ctx.read_text(rt_rel)
+    if rt_text is not None:
+        if "skip_head" not in rt_text:
+            findings.append(
+                LintFinding(
+                    rule_id="RT005",
+                    path=rt_rel,
+                    message="RVCRuntime must preserve `skip_head` vocoder tail slicing for low latency.",
+                )
+            )
+        if "parallel_encoders" not in rt_text:
+            findings.append(
+                LintFinding(
+                    rule_id="RT005",
+                    path=rt_rel,
+                    message="RVCRuntime must preserve concurrent `parallel_encoders` (ContentVec + F0).",
+                )
+            )
+
+    cv_rel = "src/a8vc/rvc/contentvec.py"
+    cv_text = ctx.read_text(cv_rel)
+    if cv_text is not None and "_is_int8_model" not in cv_text:
+        findings.append(
+            LintFinding(
+                rule_id="RT005",
+                path=cv_rel,
+                message="ContentVecOnnx must guard INT8/q8 models on GPU providers via `_is_int8_model` -> CPU.",
+            )
+        )
+
+    eng_rel = "src/a8vc/engine/rvc.py"
+    eng_text = ctx.read_text(eng_rel)
+    if eng_text is not None and "SOLAStitcher" not in eng_text:
+        findings.append(
+            LintFinding(
+                rule_id="RT005",
+                path=eng_rel,
+                message="RVCVCEngine must use `SOLAStitcher` for phase-coherent low-latency streaming.",
+            )
+        )
+
+    return findings
+

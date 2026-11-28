@@ -359,6 +359,39 @@ def _check_embedded_http_and_websocket(cfg: AppConfig) -> str:
             thread.join(timeout=5.0)
 
 
+def _check_rvc_dsp_and_sola() -> str:
+    from a8vc.rvc.dsp import MelExtractor, SOLAStitcher, quantize_f0_coarse
+    from a8vc.rvc.f0 import AutocorrF0
+
+    sr = 16000
+    t = np.arange(sr // 2, dtype=np.float32) / sr
+    tone = (0.3 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+    mel_fcpe = MelExtractor(sample_rate=sr, n_fft=1024, hop_length=160, n_mels=128, fmin=0.0, htk=False)(tone)
+    mel_rmvpe = MelExtractor(sample_rate=sr, n_fft=1024, hop_length=160, n_mels=128, fmin=30.0, htk=True)(tone)
+    if mel_fcpe.shape[1] != 128 or mel_rmvpe.shape[1] != 128:
+        raise RuntimeError(f"Unexpected RVC mel shapes: fcpe={mel_fcpe.shape}, rmvpe={mel_rmvpe.shape}")
+
+    f0 = AutocorrF0().extract(tone)
+    coarse = quantize_f0_coarse(f0)
+    voiced = f0[f0 > 0]
+    if voiced.size == 0 or not (195.0 <= float(np.median(voiced)) <= 245.0):
+        raise RuntimeError(
+            f"AutocorrF0 failed to track 220 Hz tone: median={float(np.median(voiced)) if voiced.size else 0.0}"
+        )
+    if coarse.dtype != np.int64 or int(coarse.max()) > 255:
+        raise RuntimeError(f"Invalid coarse F0 quantization: dtype={coarse.dtype}, max={int(coarse.max())}")
+
+    stitcher = SOLAStitcher(sample_rate=40000, crossfade_ms=10.0, search_ms=10.0)
+    t_out = np.arange(4000 + stitcher.required_extra_samples, dtype=np.float32) / 40000.0
+    blk = (0.3 * np.sin(2.0 * np.pi * 220.0 * t_out)).astype(np.float32)
+    y1 = stitcher.stitch(blk, 4000)
+    y2 = stitcher.stitch(blk, 4000)
+    if y1.shape != (4000,) or y2.shape != (4000,):
+        raise RuntimeError(f"Unexpected SOLA output shape: {y1.shape}, {y2.shape}")
+    return f"RVC mel/F0/SOLA verified (f0_med={float(np.median(voiced)):.1f}Hz, sola_block=4000)"
+
+
 def run_self_check(cfg: AppConfig) -> dict[str, Any]:
     """Run all runtime self-checks and return a JSON-serializable report."""
     checks = [
@@ -368,6 +401,7 @@ def run_self_check(cfg: AppConfig) -> dict[str, Any]:
         _run_probe("uvicorn_websocket_backend", _check_uvicorn_websocket_backend),
         _run_probe("provider_policy", _check_provider_policy),
         _run_probe("vad_signatures", lambda: _check_vad_signatures(cfg)),
+        _run_probe("rvc_dsp_and_sola", _check_rvc_dsp_and_sola),
         _run_probe("builtin_voices", _check_builtin_voices),
         _run_probe("embedded_http_and_websocket", lambda: _check_embedded_http_and_websocket(cfg)),
     ]

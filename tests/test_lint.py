@@ -248,6 +248,12 @@ def load():
     return sherpa_onnx
 """,
     )
+    # RT005: forbidden torch import and missing mel/SOLA/INT8 invariants in src/a8vc/rvc/
+    _write(tmp_path, "src/a8vc/rvc/f0.py", "import torch\n# broken mel\n")
+    _write(tmp_path, "src/a8vc/rvc/runtime.py", "class RVCRuntime: pass\n")
+    _write(tmp_path, "src/a8vc/rvc/contentvec.py", "class ContentVecOnnx: pass\n")
+    _write(tmp_path, "src/a8vc/engine/rvc.py", "class RVCVCEngine: pass\n")
+
     # API001 + API002 + API003: missing global exception handler, unprimed tts_stream, unguarded ws_voice_changer
     _write(
         tmp_path,
@@ -290,6 +296,7 @@ def main():
         "RT002",
         "RT003",
         "RT004",
+        "RT005",
         "API001",
         "API002",
         "API003",

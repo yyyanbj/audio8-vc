@@ -167,9 +167,53 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # --- live ---
     live_p = sub.add_parser("live", help="Run local real-time microphone -> target voice passthrough")
-    live_p.add_argument("--voice", required=True, help="Initial target voice ID or .a8voice path")
+    live_p.add_argument("--voice", required=True, help="Initial target voice ID (.a8voice or RVC .onnx)")
+    live_p.add_argument(
+        "--mode",
+        choices=["cascaded", "rvc"],
+        default=None,
+        help="Voice conversion engine mode (default from config; 'rvc' for 100~300ms streaming)",
+    )
+    live_p.add_argument("--pitch", type=float, default=None, help="RVC pitch shift in semitones (e.g. +12)")
+    live_p.add_argument("--block-ms", type=int, default=None, help="RVC streaming block duration (ms)")
+    live_p.add_argument("--extra-ms", type=int, default=None, help="RVC history context duration (ms)")
+    live_p.add_argument("--f0", default=None, help="RVC F0 method (auto/fcpe/rmvpe/dsp)")
+    live_p.add_argument("--noise-gate", type=float, default=None, help="RVC noise gate threshold (dBFS)")
     live_p.add_argument("--input-device", default="", help="Input device index or name")
     live_p.add_argument("--output-device", default="", help="Output device index or name")
+
+    # --- rvc ---
+    rvc_p = sub.add_parser("rvc", help="Manage and run ultra-low-latency RVC v2 ONNX voice conversion")
+    rvc_sub = rvc_p.add_subparsers(dest="rvc_cmd", required=True)
+
+    rvc_sub.add_parser("list", help="List installed RVC .onnx voice models")
+
+    rvc_imp = rvc_sub.add_parser("import", help="Import an RVC v2 .onnx voice model into voices/rvc")
+    rvc_imp.add_argument("onnx_path", help="Path to RVC .onnx voice model")
+    rvc_imp.add_argument("--id", default="", dest="voice_id", help="Target voice_id")
+    rvc_imp.add_argument("--name", default="", help="Display name")
+    rvc_imp.add_argument("--description", default="", help="Optional description")
+    rvc_imp.add_argument("--sample-rate", type=int, default=0, help="Override sample rate (auto-detected if 0)")
+    rvc_imp.add_argument("--default-pitch", type=float, default=0.0, help="Default semitone shift")
+    rvc_imp.add_argument("--overwrite", action="store_true", help="Overwrite if voice_id exists")
+
+    rvc_conv = rvc_sub.add_parser("convert", help="Convert an audio file offline using RVC ONNX")
+    rvc_conv.add_argument("--in", required=True, dest="in_path", help="Input audio file (.wav/.flac/.ogg)")
+    rvc_conv.add_argument("--out", required=True, dest="out_path", help="Output .wav file")
+    rvc_conv.add_argument("--voice", required=True, help="RVC voice_id or path to .onnx")
+    rvc_conv.add_argument("--pitch", type=float, default=0.0, help="Pitch shift in semitones")
+    rvc_conv.add_argument("--f0", default=None, help="F0 method override (auto/fcpe/rmvpe/dsp)")
+    rvc_conv.add_argument("--rms-mix", type=float, default=0.25, help="Source volume envelope blend (0..1)")
+
+    rvc_bench = rvc_sub.add_parser("benchmark", help="Benchmark streaming RVC v2 ONNX block latency & SOLA continuity")
+    rvc_bench.add_argument("--voice", required=True, help="RVC voice_id or path to .onnx")
+    rvc_bench.add_argument("--block-ms", type=int, default=None, help="Streaming block size (ms)")
+    rvc_bench.add_argument("--extra-ms", type=int, default=None, help="Extra sliding context (ms)")
+    rvc_bench.add_argument("--vocoder-ctx-ms", type=int, default=None, help="Vocoder tail context (ms)")
+    rvc_bench.add_argument("--f0", default=None, help="F0 method (auto/fcpe/rmvpe/dsp)")
+    rvc_bench.add_argument("--provider", default=None, help="Override ONNX provider")
+    rvc_bench.add_argument("--blocks", type=int, default=10, help="Number of streaming blocks to measure")
+    rvc_bench.add_argument("--json", action="store_true", dest="as_json", help="Output JSON report")
 
     # --- serve ---
     serve_p = sub.add_parser("serve", help="Start HTTP + WebSocket streaming server and Web UI")
@@ -213,6 +257,16 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     dl_p.add_argument("--asr-sensevoice", action="store_true", help="Download SenseVoice INT8 ASR")
     dl_p.add_argument("--silero-vad", action="store_true", help="Download Silero VAD ONNX (~2 MB)")
+    dl_p.add_argument(
+        "--rvc",
+        action="store_true",
+        help="Download pure-ONNX RVC v2 base models (ContentVec-768 q8 + FCPE, ~157 MB)",
+    )
+    dl_p.add_argument(
+        "--rvc-hq",
+        action="store_true",
+        help="Download FP32 ContentVec-768 + RMVPE + FCPE for GPU RVC inference",
+    )
     dl_p.add_argument(
         "--all",
         action="store_true",
@@ -534,7 +588,237 @@ def _cmd_benchmark(args: argparse.Namespace, cfg: AppConfig) -> int:
     return 0
 
 
+def _cmd_rvc(args: argparse.Namespace, cfg: AppConfig) -> int:
+
+    import numpy as np
+
+    from a8vc.audio.io import load_audio
+    from a8vc.engine.rvc import RVCVCEngine
+    from a8vc.rvc.runtime import RVCRuntime
+    from a8vc.rvc.voices import RVCVoiceStore
+
+    store = RVCVoiceStore(cfg.paths.rvc_voices_dir)
+
+    if args.rvc_cmd == "list":
+        voices = store.list_voices()
+        if not voices:
+            print(f"No RVC .onnx voice models found in {store.root}")
+            print("Tip: run `a8vc rvc import <model.onnx>` or train one with `training/rvc/train_rvc.py`.")
+            return 0
+        for v in voices:
+            mb = v["size_bytes"] / (1024 * 1024)
+            print(
+                f"- {v['voice_id']:<20} name={v['name']}  ver={v['version']}  "
+                f"sr={v['sample_rate']}Hz  f0={v['f0']}  pitch={v['default_f0_up_key']:+.1f}  size={mb:.1f}MB"
+            )
+        return 0
+
+    if args.rvc_cmd == "import":
+        pack = store.import_onnx_file(
+            args.onnx_path,
+            voice_id=args.voice_id or None,
+            name=args.name or None,
+            description=args.description,
+            sample_rate=args.sample_rate if args.sample_rate > 0 else None,
+            default_f0_up_key=args.default_pitch,
+            overwrite=args.overwrite,
+        )
+        print(
+            f"Imported RVC voice '{pack.voice_id}' -> {pack.model_path} "
+            f"({pack.metadata.version}, {pack.metadata.sample_rate}Hz, f0={pack.metadata.f0})"
+        )
+        return 0
+
+    if args.rvc_cmd == "convert":
+        if args.f0:
+            cfg.rvc.f0_method = args.f0
+        pack = store.load(args.voice)
+        rt = RVCRuntime(cfg.paths.rvc_model_dir, cfg.rvc, cfg.runtime)
+        try:
+            audio, sr = load_audio(args.in_path)
+            res = rt.convert_audio_offline(
+                audio,
+                sr,
+                pack,
+                f0_up_key=args.pitch,
+                rms_mix_rate=args.rms_mix,
+            )
+            save_wav(args.out_path, res.audio, res.sample_rate)
+            dur = res.audio.size / max(1, res.sample_rate)
+            print(
+                f"Converted {args.in_path} -> {args.out_path} ({dur:.2f}s @ {res.sample_rate}Hz) | "
+                f"CV={res.contentvec_ms:.1f}ms F0={res.f0_ms:.1f}ms NetG={res.generator_ms:.1f}ms "
+                f"total={res.total_ms:.1f}ms"
+            )
+        finally:
+            rt.close()
+        return 0
+
+    if args.rvc_cmd == "benchmark":
+        if args.provider:
+            cfg.runtime.provider = args.provider
+        if args.f0:
+            cfg.rvc.f0_method = args.f0
+        if args.block_ms is not None:
+            cfg.rvc.block_ms = args.block_ms
+        if args.extra_ms is not None:
+            cfg.rvc.extra_context_ms = args.extra_ms
+        if args.vocoder_ctx_ms is not None:
+            cfg.rvc.vocoder_context_ms = args.vocoder_ctx_ms
+
+        pack = store.load(args.voice)
+        rt = RVCRuntime(cfg.paths.rvc_model_dir, cfg.rvc, cfg.runtime)
+        engine = RVCVCEngine(runtime=rt, cfg=cfg.rvc)
+        try:
+            warm_ms = engine.set_voice(pack, warm=True)
+            sr = 16000
+            block_n = int(round(cfg.rvc.block_ms * sr / 1000.0))
+            n_blocks = max(3, int(args.blocks))
+            # Synthetic voiced harmonic stream (220 Hz + harmonics)
+            total_n = block_n * n_blocks
+            t = np.arange(total_n, dtype=np.float32) / sr
+            sig = (
+                0.25 * np.sin(2.0 * np.pi * 220.0 * t)
+                + 0.12 * np.sin(2.0 * np.pi * 440.0 * t)
+                + 0.06 * np.sin(2.0 * np.pi * 660.0 * t)
+            ).astype(np.float32)
+
+            compute_ms_list: list[float] = []
+            total_lat_list: list[float] = []
+            out_chunks: list[np.ndarray] = []
+            for idx in range(n_blocks):
+                blk = sig[idx * block_n : (idx + 1) * block_n]
+                for ev in engine.process_audio(blk, sr):
+                    out_chunks.append(ev.audio)
+                    if idx >= 1:  # exclude cold block 0
+                        compute_ms_list.append(ev.prefill_ms)
+                        total_lat_list.append(ev.ttfa_ms)
+
+            avg_compute = float(np.mean(compute_ms_list)) if compute_ms_list else 0.0
+            p95_compute = float(np.percentile(compute_ms_list, 95)) if compute_ms_list else 0.0
+            avg_lat = float(np.mean(total_lat_list)) if total_lat_list else 0.0
+            rtf = avg_compute / max(1.0, float(cfg.rvc.block_ms))
+            report = {
+                "voice_id": pack.voice_id,
+                "output_sample_rate": engine.output_sample_rate,
+                "warm_ms": round(warm_ms, 2),
+                "block_ms": cfg.rvc.block_ms,
+                "extra_context_ms": cfg.rvc.extra_context_ms,
+                "vocoder_context_ms": cfg.rvc.vocoder_context_ms,
+                "f0_method": rt.f0_method,
+                "avg_compute_ms": round(avg_compute, 2),
+                "p95_compute_ms": round(p95_compute, 2),
+                "avg_est_e2e_latency_ms": round(avg_lat, 2),
+                "rtf": round(rtf, 3),
+                "realtime_capable": rtf < 1.0,
+                "rss_mb": get_process_rss_mb(),
+                "stats": engine.stats(),
+            }
+            if args.as_json:
+                _print_json(report)
+            else:
+                print(
+                    f"RVC Streaming Benchmark [{pack.voice_id}] "
+                    f"(f0={rt.f0_method}, block={cfg.rvc.block_ms}ms, extra={cfg.rvc.extra_context_ms}ms, "
+                    f"voc_ctx={cfg.rvc.vocoder_context_ms}ms):"
+                )
+                print(
+                    f"  Compute avg={avg_compute:.1f}ms  p95={p95_compute:.1f}ms  "
+                    f"RTF={rtf:.3f}x  Est E2E Latency={avg_lat:.1f}ms  RSS={report['rss_mb']:.1f}MB"
+                )
+        finally:
+            rt.close()
+        return 0
+
+    return 1
+
+
 def _cmd_live(args: argparse.Namespace, cfg: AppConfig) -> int:
+    mode = (args.mode or cfg.engine.mode or "cascaded").strip().lower()
+    in_dev = _parse_device_arg(args.input_device) or cfg.audio.input_device
+    out_dev = _parse_device_arg(args.output_device) or cfg.audio.output_device
+
+    if mode == "rvc":
+        from a8vc.engine.rvc import RVCVCEngine, StreamingRVCWorker
+        from a8vc.rvc.runtime import RVCRuntime
+        from a8vc.rvc.voices import RVCVoiceStore
+
+        if args.pitch is not None:
+            cfg.rvc.f0_up_key = args.pitch
+        if args.block_ms is not None:
+            cfg.rvc.block_ms = args.block_ms
+        if args.extra_ms is not None:
+            cfg.rvc.extra_context_ms = args.extra_ms
+        if args.f0 is not None:
+            cfg.rvc.f0_method = args.f0
+        if args.noise_gate is not None:
+            cfg.rvc.noise_gate_db = args.noise_gate
+
+        rvc_store = RVCVoiceStore(cfg.paths.rvc_voices_dir)
+        initial_rvc = rvc_store.load(args.voice)
+        rvc_rt = RVCRuntime(cfg.paths.rvc_model_dir, cfg.rvc, cfg.runtime)
+        rvc_engine = RVCVCEngine(runtime=rvc_rt, cfg=cfg.rvc)
+        warm_ms = rvc_engine.set_voice(initial_rvc, warm=True)
+        print(
+            f"[RVC] Active voice: {initial_rvc.voice_id} ({rvc_engine.output_sample_rate}Hz, "
+            f"f0={rvc_rt.f0_method}, block={cfg.rvc.block_ms}ms, pitch={cfg.rvc.f0_up_key:+.1f}, "
+            f"warm={warm_ms:.1f}ms, RSS={get_process_rss_mb():.1f}MB)"
+        )
+        bridge: LocalAudioBridge | None = None
+
+        def _on_rvc_event(event: VCOutputEvent) -> None:
+            if event.audio.size > 0 and bridge is not None:
+                bridge.playback.push(event.audio, source_sr=event.sample_rate)
+
+        rvc_worker = StreamingRVCWorker(rvc_engine, _on_rvc_event)
+        bridge = LocalAudioBridge(
+            on_input_chunk=rvc_worker.submit_audio,
+            input_sample_rate=cfg.audio.input_sample_rate,
+            output_sample_rate=rvc_engine.output_sample_rate,
+            input_block_ms=cfg.audio.input_block_ms,
+            input_device=in_dev,
+            output_device=out_dev,
+        )
+        rvc_worker.start()
+        bridge.start()
+        print("RVC live voice changer started! Commands: '<voice_id>', 'pitch <semitones>', 'list', 'stats', 'q'.")
+        try:
+            while True:
+                cmd = input("a8vc[rvc]> ").strip()
+                if cmd in {"q", "quit", "exit"}:
+                    break
+                if cmd == "list":
+                    for item in rvc_store.list_voices():
+                        print(f"  - {item['voice_id']} ({item.get('name', '')}, {item['sample_rate']}Hz)")
+                    continue
+                if cmd == "stats":
+                    _print_json(rvc_engine.stats())
+                    continue
+                if cmd.startswith("pitch "):
+                    try:
+                        val = float(cmd.split(None, 1)[1])
+                        updated = rvc_engine.update_params(f0_up_key=val)
+                        print(f"Updated pitch -> {updated['f0_up_key']:+.1f} semitones")
+                    except Exception as exc:
+                        print(f"Invalid pitch: {exc}")
+                    continue
+                if cmd:
+                    try:
+                        nxt = rvc_store.load(cmd)
+                        rvc_engine.cancel()
+                        bridge.playback.clear()
+                        ms = rvc_engine.set_voice(nxt, warm=True)
+                        print(f"Switched RVC voice -> {nxt.voice_id} (warm={ms:.1f}ms)")
+                    except Exception as exc:
+                        print(f"Failed to switch RVC voice: {exc}")
+        except (KeyboardInterrupt, EOFError):
+            pass
+        finally:
+            bridge.stop()
+            rvc_worker.stop()
+            rvc_rt.close()
+        return 0
+
     lib = VoiceLibrary(cfg.paths.voices_dir)
     initial_pack = lib.load(args.voice)
     rt = Audio8OnnxRuntime(cfg.paths.model_dir, cfg.runtime)
@@ -562,10 +846,7 @@ def _cmd_live(args: argparse.Namespace, cfg: AppConfig) -> int:
         f"RSS={get_process_rss_mb():.1f} MB)"
     )
 
-    in_dev = _parse_device_arg(args.input_device) or cfg.audio.input_device
-    out_dev = _parse_device_arg(args.output_device) or cfg.audio.output_device
-
-    bridge: LocalAudioBridge | None = None
+    bridge = None
 
     def _on_vc_event(event: VCOutputEvent) -> None:
         if event.transcript:
@@ -670,6 +951,7 @@ def _cmd_download(args: argparse.Namespace, cfg: AppConfig) -> int:
         AUDIO8_ONNX_REPO,
         HF_MIRROR_ENDPOINT,
         download_hf_snapshot,
+        download_rvc_base_models,
         download_sensevoice_asr,
         download_silero_vad,
         inspect_models,
@@ -678,9 +960,10 @@ def _cmd_download(args: argparse.Namespace, cfg: AppConfig) -> int:
     want_audio8 = bool(args.audio8_onnx or args.download_all)
     want_asr = bool(args.asr_sensevoice or args.download_all)
     want_vad = bool(args.silero_vad or args.download_all)
-    if not any([want_audio8, want_asr, want_vad]):
+    want_rvc = bool(args.rvc or args.rvc_hq)
+    if not any([want_audio8, want_asr, want_vad, want_rvc]):
         _print_json(inspect_models(cfg))
-        print("\nTip: run `a8vc download --all` (add `--mirror` in mainland China) to download models.")
+        print("\nTip: run `a8vc download --rvc` (ultra-low-latency RVC) or `a8vc download --all` (Audio8-TTS).")
         return 0
 
     endpoint = args.hf_endpoint.strip() or (HF_MIRROR_ENDPOINT if args.mirror else None)
@@ -699,6 +982,14 @@ def _cmd_download(args: argparse.Namespace, cfg: AppConfig) -> int:
     if want_vad:
         print(f"Downloading Silero VAD -> {cfg.paths.vad_model_path} ...")
         download_silero_vad(Path(cfg.paths.vad_model_path))
+    if want_rvc:
+        print(f"Downloading RVC v2 pure-ONNX base models -> {cfg.paths.rvc_model_dir} ...")
+        download_rvc_base_models(
+            Path(cfg.paths.rvc_model_dir),
+            hq_fp32=bool(args.rvc_hq),
+            include_rmvpe=bool(args.rvc_hq),
+            hf_endpoint=endpoint,
+        )
 
     print("Download complete! Model status:")
     _print_json(inspect_models(cfg))
@@ -793,6 +1084,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_benchmark(args, cfg)
     if args.command == "live":
         return _cmd_live(args, cfg)
+    if args.command == "rvc":
+        return _cmd_rvc(args, cfg)
     if args.command == "serve":
         return _cmd_serve(args, cfg)
     if args.command == "download":
