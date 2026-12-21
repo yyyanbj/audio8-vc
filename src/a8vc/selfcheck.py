@@ -1,8 +1,7 @@
-"""Runtime self-check for Audio8-VC (`a8vc self-check`).
+"""Edition-aware runtime self-check (`a8vc self-check` / `a8speech self-check` / `a8rvc self-check`).
 
-Designed to run offline (without requiring downloaded model weights) in both
-development environments and frozen Windows PyInstaller distributions. Catches
-packaging, ABI, DLL, WebSocket, VAD, and server regressions before release.
+Designed to run offline (without requiring downloaded model weights) in development environments
+and frozen Windows PyInstaller distributions for all editions (`speech`, `rvc`, `full`).
 """
 
 from __future__ import annotations
@@ -75,7 +74,7 @@ def _check_sherpa_coimport() -> str:
     return f"sherpa_onnx {ver} loaded cleanly alongside onnxruntime {ort.__version__}"
 
 
-def _check_core_imports() -> str:
+def _check_core_imports(*, include_tokenizers: bool = True) -> str:
     required = [
         "fastapi",
         "starlette",
@@ -83,10 +82,11 @@ def _check_core_imports() -> str:
         "websockets",
         "soundfile",
         "scipy.signal",
-        "tokenizers",
         "pydantic",
         "python_multipart",
     ]
+    if include_tokenizers:
+        required.append("tokenizers")
     loaded: list[str] = []
     for mod in required:
         importlib.import_module(mod)
@@ -195,9 +195,10 @@ def _check_vad_signatures(cfg: AppConfig) -> str:
 
 
 def _check_builtin_voices() -> str:
+    from a8vc.ids import A8VOICE_EXT
     from a8vc.paths import get_builtin_voices_dir
     from a8vc.voices.catalog import load_builtin_catalog
-    from a8vc.voices.format import A8VOICE_EXT, verify_voice_pack
+    from a8vc.voices.format import verify_voice_pack
 
     builtins_dir = get_builtin_voices_dir()
     catalog = load_builtin_catalog(builtins_dir)
@@ -214,8 +215,8 @@ def _check_builtin_voices() -> str:
     return f"verified {len(catalog)} bundled .a8voice packs"
 
 
-def _check_embedded_http_and_websocket(cfg: AppConfig) -> str:
-    """Boot a real embedded uvicorn server and verify HTTP JSON + TCP WebSocket `/ws/vc`."""
+def _check_embedded_http_and_websocket_speech(cfg: AppConfig) -> str:
+    """Boot a real embedded uvicorn server in Speech/Full mode and verify HTTP + TCP WS `/ws/vc`."""
     from a8vc.audio.io import float32_to_pcm16
     from a8vc.desktop import _start_embedded_server, find_available_port, wait_for_server_ready
     from a8vc.runtime.audio8_onnx import StreamAudioChunk
@@ -237,7 +238,7 @@ def _check_embedded_http_and_websocket(cfg: AppConfig) -> str:
             return 0.5
 
         def cache_stats(self) -> dict[str, Any]:
-            return {"size": 0, "capacity": 4, "hits": 1, "misses": 0}
+            return {"entries": 0, "max_entries": 4, "hits": 1, "misses": 0}
 
         def stream_audio(self, text: str, voice: VoicePack, **kwargs: Any) -> Any:
             yield StreamAudioChunk(
@@ -270,19 +271,19 @@ def _check_embedded_http_and_websocket(cfg: AppConfig) -> str:
             if not wait_for_server_ready(url, timeout_sec=10.0, server_thread=thread):
                 raise RuntimeError(f"Embedded uvicorn server failed to start on {url}")
 
-            # 1. Verify /api/health returns valid JSON
+            # 1. Verify /api/health returns valid JSON with edition
             with opener.open(f"{url}/api/health", timeout=5.0) as resp:
                 health = json.loads(resp.read().decode("utf-8"))
                 if health.get("status") != "ok":
                     raise RuntimeError(f"Unexpected /api/health payload: {health}")
 
-            # 2. Verify / returns index.html with safe response parser
+            # 2. Verify / returns edition HTML with safe response parser
             with opener.open(f"{url}/", timeout=5.0) as resp:
                 html = resp.read().decode("utf-8")
                 if "parseApiResponse" not in html:
-                    raise RuntimeError("index.html missing parseApiResponse helper")
+                    raise RuntimeError("WebUI HTML missing parseApiResponse helper")
 
-            # 3. Verify structured JSON error on missing voice (never plain-text 500)
+            # 3. Verify structured JSON error on missing voice
             req = urllib.request.Request(
                 f"{url}/api/tts/stream",
                 data=json.dumps({"voice_id": "nonexistent_selfcheck_voice", "text": "hi"}).encode(
@@ -301,7 +302,16 @@ def _check_embedded_http_and_websocket(cfg: AppConfig) -> str:
                 if "detail" not in err_body:
                     raise RuntimeError(f"Expected JSON error detail, got {err_body}") from err
 
-            # 4. Verify real TCP WebSocket upgrade + config handshake on /ws/vc
+            # 4. In speech-only edition, verify RVC route is isolated (404)
+            if not test_cfg.edition_spec.enable_rvc:
+                try:
+                    opener.open(f"{url}/api/rvc/voices", timeout=5.0)
+                    raise RuntimeError("Speech edition should not expose /api/rvc/voices")
+                except urllib.error.HTTPError as err:
+                    if err.code != 404:
+                        raise RuntimeError(f"Expected 404 for /api/rvc/voices, got {err.code}") from err
+
+            # 5. Verify real TCP WebSocket upgrade + config handshake on /ws/vc
             voices = state.library.list_voices()
             if not voices:
                 raise RuntimeError("No voices seeded into temporary self-check library")
@@ -322,7 +332,6 @@ def _check_embedded_http_and_websocket(cfg: AppConfig) -> str:
                         )
                     )
                     changed = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
-                    # Stream a 0.5s synthetic tone at 48kHz + flush and verify PCM output arrives
                     t = np.linspace(0.0, 0.5, 24000, endpoint=False, dtype=np.float32)
                     tone = 0.25 * np.sin(2.0 * np.pi * 440.0 * t).astype(np.float32)
                     await ws.send(float32_to_pcm16(tone))
@@ -351,7 +360,160 @@ def _check_embedded_http_and_websocket(cfg: AppConfig) -> str:
 
             return (
                 f"HTTP + real TCP WebSocket /ws/vc verified on 127.0.0.1:{port} "
-                f"(voice={first_voice}, pcm_out={pcm_bytes}B)"
+                f"(edition={test_cfg.app.edition}, voice={first_voice}, pcm_out={pcm_bytes}B)"
+            )
+        finally:
+            state.close()
+            server.should_exit = True
+            thread.join(timeout=5.0)
+
+
+def _check_embedded_http_and_websocket_rvc(cfg: AppConfig) -> str:
+    """Boot a real embedded uvicorn server in RVC-only edition and verify HTTP + TCP WS `/ws/vc`."""
+    from a8vc.audio.io import float32_to_pcm16
+    from a8vc.config import RuntimeConfig, RVCConfig
+    from a8vc.desktop import _start_embedded_server, find_available_port, wait_for_server_ready
+    from a8vc.rvc.runtime import RVCRuntime
+    from a8vc.rvc.voices import RVCVoiceMetadata, RVCVoiceStore
+    from a8vc.server.app import ServerState, create_app
+
+    class _StubCV:
+        active_provider = "CPUExecutionProvider"
+
+        def encode(self, audio_16k: np.ndarray) -> np.ndarray:
+            return np.zeros((1, max(1, audio_16k.size // 320), 768), dtype=np.float32)
+
+        def close(self) -> None:
+            pass
+
+    class _StubF0:
+        name = "dsp"
+        active_provider = "CPUExecutionProvider"
+
+        def extract(self, audio_16k: np.ndarray, **_kw: Any) -> np.ndarray:
+            return np.full(max(1, audio_16k.size // 160), 220.0, dtype=np.float32)
+
+        def close(self) -> None:
+            pass
+
+    class _StubGen:
+        active_provider = "CPUExecutionProvider"
+        version = "v2"
+        feature_dim = 768
+        has_f0 = True
+        sample_rate = 40000
+        samples_per_frame = 400
+
+        def synthesize(self, phone: np.ndarray, *_args: Any, **_kw: Any) -> np.ndarray:
+            n = int(phone.shape[1]) * self.samples_per_frame
+            t = np.arange(n, dtype=np.float32) / float(self.sample_rate)
+            return (0.2 * np.sin(2.0 * np.pi * 240.0 * t)).astype(np.float32)
+
+        def close(self) -> None:
+            pass
+
+    with tempfile.TemporaryDirectory(prefix="a8rvc_selfcheck_") as tmpdir:
+        test_cfg = cfg.model_copy(deep=True)
+        test_cfg.app.edition = "rvc"
+        test_cfg.engine.mode = "rvc"
+        test_cfg.paths.rvc_voices_dir = Path(tmpdir) / "rvc_voices"
+        test_cfg.paths.rvc_model_dir = Path(tmpdir) / "rvc_models"
+        test_cfg.rvc.block_ms = 100
+        test_cfg.rvc.extra_context_ms = 160
+        test_cfg.rvc.noise_gate_db = -60.0
+
+        store = RVCVoiceStore(test_cfg.paths.rvc_voices_dir)
+        dummy_onnx = store.model_path_for("selfcheck_rvc")
+        dummy_onnx.write_bytes(b"stub-rvc-onnx-" * 8)
+        store._write_metadata(RVCVoiceMetadata(voice_id="selfcheck_rvc", name="SelfCheck RVC"))
+
+        stub_rt = RVCRuntime(
+            rvc_model_dir=test_cfg.paths.rvc_model_dir,
+            rvc_cfg=RVCConfig(f0_method="dsp"),
+            runtime_cfg=RuntimeConfig(provider="cpu"),
+            contentvec=_StubCV(),  # type: ignore[arg-type]
+            f0_estimator=_StubF0(),  # type: ignore[arg-type]
+        )
+        stub_rt._voice_cache[str(dummy_onnx.resolve())] = _StubGen()  # type: ignore[assignment]
+
+        state = ServerState(
+            test_cfg,
+            rvc_library=store,
+            rvc_runtime=stub_rt,
+            desktop_mode=False,
+        )
+        app = create_app(test_cfg, state=state)
+        port = find_available_port("127.0.0.1", 0)
+        server, thread = _start_embedded_server(app, "127.0.0.1", port)
+        url = f"http://127.0.0.1:{port}"
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+        try:
+            if not wait_for_server_ready(url, timeout_sec=10.0, server_thread=thread):
+                raise RuntimeError(f"Embedded RVC server failed to start on {url}")
+
+            with opener.open(f"{url}/api/health", timeout=5.0) as resp:
+                health = json.loads(resp.read().decode("utf-8"))
+                if health.get("status") != "ok" or health.get("edition") != "rvc":
+                    raise RuntimeError(f"Unexpected RVC /api/health payload: {health}")
+
+            with opener.open(f"{url}/", timeout=5.0) as resp:
+                html = resp.read().decode("utf-8")
+                if "Audio8-RVC" not in html or "parseApiResponse" not in html:
+                    raise RuntimeError("RVC WebUI HTML invalid")
+
+            # Speech endpoints must be completely disabled (404) in RVC edition
+            try:
+                opener.open(f"{url}/api/voices", timeout=5.0)
+                raise RuntimeError("RVC edition should not expose /api/voices")
+            except urllib.error.HTTPError as err:
+                if err.code != 404:
+                    raise RuntimeError(f"Expected 404 for /api/voices in RVC edition, got {err.code}") from err
+
+            async def _probe_rvc_ws() -> tuple[dict[str, Any], dict[str, Any], int]:
+                import websockets
+
+                async with websockets.connect(f"ws://127.0.0.1:{port}/ws/vc") as ws:
+                    ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    await ws.send(
+                        json.dumps(
+                            {
+                                "type": "config",
+                                "voice_id": "selfcheck_rvc",
+                                "input_sample_rate": 16000,
+                            }
+                        )
+                    )
+                    changed = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+                    t = np.arange(4000, dtype=np.float32) / 16000.0
+                    tone = (0.35 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+                    await ws.send(float32_to_pcm16(tone))
+                    await ws.send(json.dumps({"type": "flush"}))
+
+                    pcm_bytes = 0
+                    while True:
+                        msg = await asyncio.wait_for(ws.recv(), timeout=5.0)
+                        if isinstance(msg, bytes):
+                            pcm_bytes += len(msg)
+                        else:
+                            ev = json.loads(msg)
+                            if ev.get("type") == "metrics":
+                                break
+                            if ev.get("type") == "error":
+                                raise RuntimeError(f"/ws/vc returned error: {ev.get('message')}")
+                    return ready, changed, pcm_bytes
+
+            ready_msg, changed_msg, pcm_bytes = asyncio.run(_probe_rvc_ws())
+            if ready_msg.get("mode") != "rvc":
+                raise RuntimeError(f"Expected RVC mode on /ws/vc, got {ready_msg}")
+            if changed_msg.get("type") != "voice_changed":
+                raise RuntimeError(f"Unexpected /ws/vc voice_changed: {changed_msg}")
+            if pcm_bytes <= 0:
+                raise RuntimeError("Expected non-empty PCM16 audio output from RVC /ws/vc")
+
+            return (
+                f"RVC HTTP + real TCP WebSocket /ws/vc verified on 127.0.0.1:{port} "
+                f"(pcm_out={pcm_bytes}B)"
             )
         finally:
             state.close()
@@ -392,22 +554,90 @@ def _check_rvc_dsp_and_sola() -> str:
     return f"RVC mel/F0/SOLA verified (f0_med={float(np.median(voiced)):.1f}Hz, sola_block=4000)"
 
 
+def _check_rvc_frozen_isolation() -> str:
+    from a8vc.paths import is_frozen
+
+    if not is_frozen():
+        return "source dev environment (RVC runtime isolation enforced via edition gating)"
+    # In a frozen Audio8-RVC bundle, sherpa_onnx & tokenizers must NOT be bundled
+    leaked: list[str] = []
+    for mod in ("sherpa_onnx", "tokenizers", "a8vc.asr.sherpa", "a8vc.voices.catalog"):
+        try:
+            importlib.import_module(mod)
+            leaked.append(mod)
+        except ImportError:
+            pass
+    if leaked:
+        raise RuntimeError(f"Frozen Audio8-RVC bundle unexpectedly contains speech modules: {leaked}")
+    return "verified frozen Audio8-RVC bundle excludes sherpa_onnx, tokenizers, and .a8voice modules"
+
+
+def _check_speech_frozen_isolation() -> str:
+    from a8vc.paths import is_frozen
+
+    if not is_frozen():
+        return "source dev environment (Speech runtime isolation enforced via edition gating)"
+    leaked: list[str] = []
+    for mod in ("a8vc.rvc.runtime", "a8vc.engine.rvc"):
+        try:
+            importlib.import_module(mod)
+            leaked.append(mod)
+        except ImportError:
+            pass
+    if leaked:
+        raise RuntimeError(f"Frozen Audio8-Speech bundle unexpectedly contains RVC modules: {leaked}")
+    return "verified frozen Audio8-Speech bundle excludes RVC runtime modules"
+
+
 def run_self_check(cfg: AppConfig) -> dict[str, Any]:
-    """Run all runtime self-checks and return a JSON-serializable report."""
-    checks = [
+    """Run edition-appropriate runtime self-checks and return a JSON-serializable report."""
+    spec = cfg.edition_spec
+    checks: list[SelfCheckItem] = [
         _run_probe("onnxruntime", _check_onnxruntime),
-        _run_probe("sherpa_coimport", _check_sherpa_coimport),
-        _run_probe("core_imports", _check_core_imports),
-        _run_probe("uvicorn_websocket_backend", _check_uvicorn_websocket_backend),
-        _run_probe("provider_policy", _check_provider_policy),
-        _run_probe("vad_signatures", lambda: _check_vad_signatures(cfg)),
-        _run_probe("rvc_dsp_and_sola", _check_rvc_dsp_and_sola),
-        _run_probe("builtin_voices", _check_builtin_voices),
-        _run_probe("embedded_http_and_websocket", lambda: _check_embedded_http_and_websocket(cfg)),
     ]
+
+    if spec.enable_speech:
+        checks.append(_run_probe("sherpa_coimport", _check_sherpa_coimport))
+
+    checks.append(
+        _run_probe(
+            "core_imports",
+            lambda: _check_core_imports(include_tokenizers=spec.enable_speech),
+        )
+    )
+    checks.append(_run_probe("uvicorn_websocket_backend", _check_uvicorn_websocket_backend))
+
+    if spec.enable_speech:
+        checks.append(_run_probe("provider_policy", _check_provider_policy))
+        checks.append(_run_probe("vad_signatures", lambda: _check_vad_signatures(cfg)))
+    if spec.enable_rvc:
+        checks.append(_run_probe("rvc_dsp_and_sola", _check_rvc_dsp_and_sola))
+    if spec.enable_speech:
+        checks.append(_run_probe("builtin_voices", _check_builtin_voices))
+
+    if spec.id == "rvc":
+        checks.append(_run_probe("rvc_isolation", _check_rvc_frozen_isolation))
+        checks.append(
+            _run_probe(
+                "embedded_http_and_websocket",
+                lambda: _check_embedded_http_and_websocket_rvc(cfg),
+            )
+        )
+    else:
+        if spec.id == "speech":
+            checks.append(_run_probe("speech_isolation", _check_speech_frozen_isolation))
+        checks.append(
+            _run_probe(
+                "embedded_http_and_websocket",
+                lambda: _check_embedded_http_and_websocket_speech(cfg),
+            )
+        )
+
     passed = all(c.ok for c in checks)
     return {
         "ok": passed,
+        "edition": spec.id,
+        "app_name": spec.app_name,
         "passed": sum(1 for c in checks if c.ok),
         "failed": sum(1 for c in checks if not c.ok),
         "total": len(checks),

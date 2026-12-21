@@ -6,10 +6,16 @@ import re
 
 from a8vc.lint.core import LintContext, LintFinding, register_rule
 
+_WEBUI_FILES = (
+    "src/a8vc/server/static/index.html",
+    "src/a8vc/server/static/speech.html",
+    "src/a8vc/server/static/rvc.html",
+)
+
 
 @register_rule(
     "WEB001",
-    title="WebUI must parse API responses with parseApiResponse (no raw response.json() calls)",
+    title="WebUIs must parse API responses with parseApiResponse (no raw response.json() calls)",
     category="web",
     description=(
         "Calling `await res.json()` directly throws `SyntaxError: Unexpected token 'I'` when a proxy or "
@@ -18,33 +24,36 @@ from a8vc.lint.core import LintContext, LintFinding, register_rule
     history="v0.2.0 index.html crashed on plain-text HTTP 500 responses, masking error messages in the browser UI.",
 )
 def check_no_raw_res_json(ctx: LintContext) -> list[LintFinding]:
-    rel = "src/a8vc/server/static/index.html"
-    text = ctx.read_text(rel)
-    if text is None:
-        return [LintFinding(rule_id="WEB001", path=rel, message="Missing WebUI index.html.")]
-
     findings: list[LintFinding] = []
-    if "async function parseApiResponse(" not in text:
-        findings.append(
-            LintFinding(
-                rule_id="WEB001",
-                path=rel,
-                message="index.html is missing `async function parseApiResponse(res)` safe JSON/text parser.",
-                hint="Define `parseApiResponse(res)` reading `await res.text()` with safe `JSON.parse` fallback.",
-            )
-        )
+    index_rel = "src/a8vc/server/static/index.html"
+    if ctx.read_text(index_rel) is None:
+        return [LintFinding(rule_id="WEB001", path=index_rel, message="Missing WebUI index.html.")]
 
-    for m in re.finditer(r"\b\w+\.json\s*\(", text):
-        line = text.count("\n", 0, m.start()) + 1
-        findings.append(
-            LintFinding(
-                rule_id="WEB001",
-                path=rel,
-                line=line,
-                message=f"Unsafe direct `.json()` call (`{m.group(0).strip()}`) found in index.html.",
-                hint="Use `await parseApiResponse(res)` so non-JSON 500/proxy errors display clearly instead of throwing SyntaxError.",
+    for rel in _WEBUI_FILES:
+        text = ctx.read_text(rel)
+        if text is None:
+            continue
+        if "async function parseApiResponse(" not in text:
+            findings.append(
+                LintFinding(
+                    rule_id="WEB001",
+                    path=rel,
+                    message=f"{rel} is missing `async function parseApiResponse(res)` safe JSON/text parser.",
+                    hint="Define `parseApiResponse(res)` reading `await res.text()` with safe `JSON.parse` fallback.",
+                )
             )
-        )
+
+        for m in re.finditer(r"\b\w+\.json\s*\(", text):
+            line = text.count("\n", 0, m.start()) + 1
+            findings.append(
+                LintFinding(
+                    rule_id="WEB001",
+                    path=rel,
+                    line=line,
+                    message=f"Unsafe direct `.json()` call (`{m.group(0).strip()}`) found in {rel}.",
+                    hint="Use `await parseApiResponse(res)` so non-JSON 500/proxy errors display clearly instead of throwing SyntaxError.",
+                )
+            )
 
     return findings
 
@@ -62,11 +71,6 @@ def check_no_raw_res_json(ctx: LintContext) -> list[LintFinding]:
     history="Browser WebSocket voice changing failed silently in Chromium/WebView2 when AudioContext or ScriptProcessor stalled.",
 )
 def check_browser_vc_audio_pipeline(ctx: LintContext) -> list[LintFinding]:
-    rel = "src/a8vc/server/static/index.html"
-    text = ctx.read_text(rel)
-    if text is None:
-        return []
-
     findings: list[LintFinding] = []
     checks = [
         (
@@ -76,7 +80,7 @@ def check_browser_vc_audio_pipeline(ctx: LintContext) -> list[LintFinding]:
         ),
         (
             r"audioCtx\.resume\s*\(",
-            "index.html does not call `audioCtx.resume()` to unlock browser autoplay/capture.",
+            "WebUI does not call `audioCtx.resume()` to unlock browser autoplay/capture.",
             "Call `await audioCtx.resume()` when `audioCtx.state === 'suspended'`.",
         ),
         (
@@ -100,14 +104,18 @@ def check_browser_vc_audio_pipeline(ctx: LintContext) -> list[LintFinding]:
             'Handle `msg.type === "error"` and display `msg.message` in logs and status metrics.',
         ),
     ]
-    for pattern, msg, hint in checks:
-        if not re.search(pattern, text):
-            findings.append(
-                LintFinding(
-                    rule_id="WEB002",
-                    path=rel,
-                    message=msg,
-                    hint=hint,
+    for rel in _WEBUI_FILES:
+        text = ctx.read_text(rel)
+        if text is None:
+            continue
+        for pattern, msg, hint in checks:
+            if not re.search(pattern, text):
+                findings.append(
+                    LintFinding(
+                        rule_id="WEB002",
+                        path=rel,
+                        message=msg,
+                        hint=hint,
+                    )
                 )
-            )
     return findings

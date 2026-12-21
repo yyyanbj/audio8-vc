@@ -11,8 +11,6 @@ from typing import Any
 from a8vc.audio.device import LocalAudioBridge
 from a8vc.config import AppConfig
 from a8vc.engine.base import VCOutputEvent, VoiceConversionEngine
-from a8vc.engine.cascaded import RealtimeVCWorker
-from a8vc.engine.rvc import RVCVCEngine, StreamingRVCWorker
 
 
 def _normalize_device_id(value: str | int | None) -> str | int | None:
@@ -50,7 +48,7 @@ class LocalLiveSessionManager:
         self._lock = threading.RLock()
         self._running = False
         self._engine: VoiceConversionEngine | None = None
-        self._worker: RealtimeVCWorker | StreamingRVCWorker | None = None
+        self._worker: Any = None
         self._bridge: Any = None
         self._engine_mode: str = cfg.engine.mode
 
@@ -80,6 +78,42 @@ class LocalLiveSessionManager:
         with self._lock:
             self._recent_events.append(entry)
 
+    def push_external_audio(
+        self,
+        audio: Any,
+        *,
+        source_sr: int,
+        output_device: str | int | None = None,
+    ) -> tuple[bool, int]:
+        """Inject audio into the active bridge playback queue if running on the same output device.
+
+        Returns `(accepted, active_output_sample_rate)`. Lets direct TTS share an open
+        WASAPI/VB-Cable output device with an active ASR->TTS session without contention.
+        """
+        norm_dev = _normalize_device_id(output_device)
+        with self._lock:
+            if not self._running or self._bridge is None:
+                return False, self._cfg.audio.output_sample_rate
+            if norm_dev != self._output_device:
+                return False, self._cfg.audio.output_sample_rate
+            self._bridge.playback.push(audio, source_sr=source_sr)
+            active_sr = int(
+                getattr(
+                    self._bridge,
+                    "active_output_sample_rate",
+                    self._cfg.audio.output_sample_rate,
+                )
+            )
+            return True, active_sr
+
+    def clear_playback(self) -> bool:
+        """Clear queued playback audio on the active bridge (used when stopping TTS)."""
+        with self._lock:
+            if not self._running or self._bridge is None:
+                return False
+            self._bridge.playback.clear()
+            return True
+
     def start(
         self,
         *,
@@ -100,11 +134,12 @@ class LocalLiveSessionManager:
                 self._stop_locked()
 
             engine: VoiceConversionEngine | None = None
-            worker: RealtimeVCWorker | StreamingRVCWorker | None = None
+            worker: Any = None
             bridge: Any = None
             try:
                 engine = self._call_create_engine(pack.voice_id, mode)
-                if isinstance(engine, RVCVCEngine) and rvc_params:
+                is_rvc = engine.mode == "rvc"
+                if is_rvc and rvc_params and hasattr(engine, "update_params"):
                     engine.update_params(**{k: v for k, v in rvc_params.items() if v is not None})
                 warm_ms = engine.set_voice(pack, warm=True)
 
@@ -145,13 +180,17 @@ class LocalLiveSessionManager:
                         self._last_error = msg
                     self._record_event("error", {"message": msg})
 
-                if isinstance(engine, RVCVCEngine):
+                if is_rvc:
+                    from a8vc.engine.rvc import StreamingRVCWorker
+
                     worker = StreamingRVCWorker(
-                        engine,
+                        engine,  # type: ignore[arg-type]
                         _on_event,
                         on_error=_on_error,
                     )
                 else:
+                    from a8vc.engine.cascaded import RealtimeVCWorker
+
                     worker = RealtimeVCWorker(
                         engine,  # type: ignore[arg-type]
                         _on_event,
@@ -162,7 +201,7 @@ class LocalLiveSessionManager:
                     on_input_chunk=worker.submit_audio,
                     input_sample_rate=self._cfg.audio.input_sample_rate,
                     output_sample_rate=engine.output_sample_rate
-                    if isinstance(engine, RVCVCEngine)
+                    if is_rvc
                     else self._cfg.audio.output_sample_rate,
                     input_block_ms=self._cfg.audio.input_block_ms,
                     input_device=in_dev,
@@ -247,9 +286,9 @@ class LocalLiveSessionManager:
     def update_rvc_params(self, **params: Any) -> dict[str, Any]:
         """Hot-update pitch shift, block size, or noise gate on an active RVC live session."""
         with self._lock:
-            if not self._running or not isinstance(self._engine, RVCVCEngine):
+            if not self._running or self._engine is None or self._engine.mode != "rvc":
                 raise RuntimeError("No active RVC live session is running.")
-            updated = self._engine.update_params(
+            updated = self._engine.update_params(  # type: ignore[attr-defined]
                 **{k: v for k, v in params.items() if v is not None}
             )
             self._record_event("rvc_params", updated)
@@ -326,7 +365,7 @@ class LocalLiveSessionManager:
                 "last_transcript": self._last_transcript,
                 "last_metrics": self._last_metrics,
                 "rvc_stats": self._engine.stats()
-                if isinstance(self._engine, RVCVCEngine)
+                if (self._engine is not None and self._engine.mode == "rvc")
                 else None,
                 "last_error": self._last_error,
                 "events": list(self._recent_events)[-10:],

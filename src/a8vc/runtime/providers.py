@@ -485,7 +485,12 @@ def create_onnx_session(
             ort_module=ort_module,
         )
         effective_global = configured is not None
-    elif use_global_pool is None and ort_module is None and _GLOBAL_POOL_THREADS is not None:
+    elif (
+        (ort_module is None or getattr(ort_module, "__name__", "") == "onnxruntime")
+        and _GLOBAL_POOL_THREADS is not None
+    ):
+        # Once ORT's process-global thread pool is initialized, ORT C++ requires
+        # use_per_session_threads=False for every subsequent session in the process.
         effective_global = True
 
     available = list(ort.get_available_providers())

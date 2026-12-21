@@ -180,7 +180,7 @@ wheels = [
 
 [[package]]
 name = "audio8-vc"
-version = "0.3.0"
+version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
@@ -239,12 +239,26 @@ windows = [
     { name = "sherpa-onnx-core" },
     { name = "sounddevice" },
 ]
+windows-rvc = [
+    { name = "huggingface-hub" },
+    { name = "pywebview" },
+    { name = "sounddevice" },
+]
+windows-speech = [
+    { name = "huggingface-hub" },
+    { name = "pywebview" },
+    { name = "sherpa-onnx" },
+    { name = "sherpa-onnx-core" },
+    { name = "sounddevice" },
+]
 
 [package.metadata]
 requires-dist = [
     { name = "accelerate", marker = "extra == 'train'", specifier = ">=1.0" },
     { name = "audio8-vc", extras = ["audio", "asr", "download"], marker = "extra == 'all'" },
     { name = "audio8-vc", extras = ["audio", "asr", "download", "desktop"], marker = "extra == 'windows'" },
+    { name = "audio8-vc", extras = ["audio", "asr", "download", "desktop"], marker = "extra == 'windows-speech'" },
+    { name = "audio8-vc", extras = ["audio", "download", "desktop"], marker = "extra == 'windows-rvc'" },
     { name = "datasets", marker = "extra == 'train'", specifier = ">=3.0" },
     { name = "deepspeed", marker = "extra == 'train'", specifier = ">=0.15" },
     { name = "fastapi", specifier = ">=0.110,<1" },
@@ -269,7 +283,7 @@ requires-dist = [
     { name = "transformers", marker = "extra == 'train'", specifier = ">=4.57.0,<5" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.29,<1" },
 ]
-provides-extras = ["audio", "asr", "download", "desktop", "build", "train", "all", "windows", "dev"]
+provides-extras = ["audio", "asr", "download", "desktop", "build", "train", "all", "windows", "windows-speech", "windows-rvc", "dev"]
 
 [[package]]
 name = "bottle"

@@ -11,7 +11,6 @@ import hashlib
 import io
 import json
 import os
-import re
 import tempfile
 import zipfile
 from dataclasses import dataclass
@@ -22,23 +21,15 @@ from typing import Any
 import numpy as np
 from pydantic import BaseModel, Field
 
-A8VOICE_EXT = ".a8voice"
-A8VOICE_FORMAT = "a8voice"
-A8VOICE_SCHEMA_VERSION = 1
+from a8vc.ids import (
+    A8VOICE_EXT,
+    A8VOICE_FORMAT,
+    A8VOICE_SCHEMA_VERSION,
+    validate_voice_id,
+)
 
-_VOICE_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
 _MAX_MANIFEST_BYTES = 1 * 1024 * 1024  # 1 MiB
 _MAX_CODES_BYTES = 32 * 1024 * 1024  # 32 MiB
-
-
-def validate_voice_id(voice_id: str) -> str:
-    """Validate that voice_id is a safe single-component identifier."""
-    cleaned = voice_id.strip()
-    if not cleaned or cleaned in {".", ".."} or not _VOICE_ID_RE.match(cleaned):
-        raise ValueError(
-            f"Invalid voice_id {voice_id!r}: must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$"
-        )
-    return cleaned
 
 
 class VoiceManifest(BaseModel):

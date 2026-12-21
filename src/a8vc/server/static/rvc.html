@@ -1,0 +1,1190 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Audio8-RVC 实时语音变声器</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="icon" type="image/png" sizes="256x256" href="/icon.png" />
+  <link rel="alternate icon" href="/favicon.ico" />
+  <style>
+    :root {
+      --bg: #0f0c18;
+      --card: #181426;
+      --card-inner: #120f1e;
+      --border: #2c2442;
+      --text: #f0ecfa;
+      --muted: #a79bc4;
+      --accent: #9b5cff;
+      --accent-hover: #ae77ff;
+      --ok: #2ecc71;
+      --warn: #f5a623;
+      --err: #e74c3c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 18px 28px;
+      font-family: "Segoe UI", "Microsoft YaHei UI", -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1140px; margin: 0 auto; display: grid; gap: 14px; }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .brand { display: flex; align-items: flex-start; gap: 12px; }
+    .brand-icon {
+      width: 46px;
+      height: 46px;
+      border-radius: 12px;
+      flex-shrink: 0;
+      box-shadow: 0 4px 16px rgba(155, 92, 255, 0.30);
+    }
+    h1 { margin: 0 0 4px; font-size: 21px; letter-spacing: 0.2px; }
+    .badge-edition {
+      display: inline-block;
+      margin-left: 8px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      vertical-align: middle;
+      background: rgba(155, 92, 255, 0.18);
+      color: #d0adff;
+      border: 1px solid rgba(155, 92, 255, 0.38);
+    }
+    .sub { color: var(--muted); font-size: 12.5px; margin: 0; }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; }
+    .toolbar button { width: auto; margin: 0; padding: 7px 12px; font-size: 12.5px; }
+    .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(350px, 1fr)); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 15px 16px;
+    }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .card h2 { margin: 0; font-size: 15px; color: #fff; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 4px; }
+    input, select, textarea, button {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #100d1b;
+      color: var(--text);
+      font-size: 13px;
+      font-family: inherit;
+    }
+    input[type="checkbox"] { width: auto; margin-right: 6px; vertical-align: middle; }
+    input[type="range"] { padding: 2px 0; }
+    button {
+      cursor: pointer;
+      background: var(--accent);
+      border-color: transparent;
+      font-weight: 600;
+      margin-top: 10px;
+      transition: background 0.15s ease;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button.secondary { background: #29223e; }
+    button.secondary:hover:not(:disabled) { background: #362d52; }
+    button.danger { background: var(--err); }
+    button.danger:hover:not(:disabled) { background: #f05d4d; }
+    button.small { width: auto; margin: 0; padding: 5px 10px; font-size: 12px; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row > * { flex: 1; }
+    .preset-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .preset-btn {
+      width: auto;
+      margin: 0;
+      padding: 3px 9px;
+      font-size: 11.5px;
+      background: #231c36;
+      color: #d2c5f0;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      font-weight: 500;
+    }
+    .preset-btn:hover { background: var(--accent); color: #fff; }
+    .pill-bar { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: #231d36;
+      color: var(--muted);
+    }
+    .pill.ok { background: rgba(46, 204, 113, 0.16); color: var(--ok); }
+    .pill.warn { background: rgba(245, 166, 35, 0.16); color: var(--warn); }
+    .pill.err { background: rgba(231, 76, 60, 0.18); color: #ff796b; }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      background: #100d1b;
+      padding: 4px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .tab-btn {
+      flex: 1;
+      margin: 0;
+      padding: 7px 10px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12.5px;
+      border-radius: 6px;
+    }
+    .tab-btn.active { background: var(--accent); color: #fff; }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .tip {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #171229;
+      border: 1px solid #352757;
+      font-size: 12px;
+      color: #ccbce8;
+    }
+    .progress-wrap {
+      margin-top: 8px;
+      height: 8px;
+      border-radius: 999px;
+      background: #0d0a16;
+      border: 1px solid var(--border);
+      overflow: hidden;
+      display: none;
+    }
+    .progress-bar {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, #9b5cff, #2ecc71);
+      transition: width 0.25s ease;
+    }
+    .voice-list { display: grid; gap: 8px; max-height: 280px; overflow-y: auto; }
+    .voice-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--card-inner);
+      font-size: 13px;
+    }
+    .voice-item.active { border-color: var(--accent); background: #1e1634; }
+    .voice-actions { display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
+    .metrics-box {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: #0d0a16;
+      border: 1px solid var(--border);
+      font-size: 12px;
+      color: #d4cae8;
+      white-space: pre-wrap;
+    }
+    audio { width: 100%; margin-top: 10px; }
+    pre {
+      margin: 0;
+      padding: 10px;
+      border-radius: 8px;
+      background: #0b0913;
+      color: #c3b8db;
+      font-size: 12px;
+      max-height: 170px;
+      overflow: auto;
+      white-space: pre-wrap;
+    }
+    .check-inline {
+      display: inline-flex;
+      align-items: center;
+      font-size: 12.5px;
+      color: var(--muted);
+      margin: 6px 12px 0 0;
+      cursor: pointer;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header">
+      <div class="brand">
+        <img class="brand-icon" src="/icon.svg" alt="Audio8-RVC" width="46" height="46" />
+        <div>
+          <h1>Audio8-RVC 实时语音变声器<span class="badge-edition">实时变声版 · 纯 ONNX RVC v2</span></h1>
+          <p class="sub">100~300ms 超低延迟流式变声 · 完整保留原声语气/情感/节奏 · SOLA 相位无损拼接 · 零 PyTorch</p>
+          <div class="pill-bar">
+            <span class="pill" id="pill-status">检测服务中...</span>
+            <span class="pill" id="pill-provider">加速后端: --</span>
+            <span class="pill" id="pill-rss">RSS: -- MB</span>
+            <span class="pill" id="pill-mode">模式: --</span>
+          </div>
+        </div>
+      </div>
+      <div class="toolbar">
+        <button class="secondary" id="btn-open-rvc-voices" title="在系统文件管理器中打开 RVC .onnx 音色目录">打开 RVC 音色目录</button>
+        <button class="secondary" id="btn-open-data" title="在系统文件管理器中打开数据与模型目录">打开数据目录</button>
+      </div>
+    </div>
+
+    <!-- RVC Base Model Readiness & One-Click Download -->
+    <div class="card" id="models-card">
+      <div class="card-head">
+        <h2>RVC 基础模型状态与一键部署</h2>
+        <button class="secondary small" id="btn-refresh-models">刷新状态</button>
+      </div>
+      <div class="pill-bar">
+        <span class="pill" id="m-rvc-base">ContentVec-768: 检测中</span>
+        <span class="pill" id="m-rvc-f0">音高模型 (FCPE/RMVPE): 检测中</span>
+        <span class="pill" id="m-rvc-voices">已导入 RVC 音色: 检测中</span>
+      </div>
+      <div style="margin-top: 8px;">
+        <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px;">
+          <div>
+            <label class="check-inline"><input type="checkbox" id="chk-mirror" checked /> 使用国内加速镜像 (hf-mirror.com)</label>
+            <label class="check-inline"><input type="checkbox" id="chk-rvc-hq" /> 下载 GPU 高精度 FP32 + RMVPE（~770MB；默认轻量 INT8+FCPE 约 157MB）</label>
+          </div>
+          <button id="btn-download-models" class="small" style="padding:7px 14px;">一键下载 RVC 基础模型</button>
+        </div>
+        <div class="progress-wrap" id="dl-progress-wrap">
+          <div class="progress-bar" id="dl-progress-bar"></div>
+        </div>
+        <p class="sub" id="dl-message" style="margin-top:6px;"></p>
+      </div>
+    </div>
+
+    <div class="grid">
+      <!-- Real-Time RVC Controls -->
+      <div class="card">
+        <div class="card-head">
+          <h2>1. 实时语音变声控制 (RVC v2 · SOLA)</h2>
+          <button class="secondary small" id="btn-refresh-devices">刷新声卡</button>
+        </div>
+
+        <label for="vc-rvc-voice">目标 RVC 音色 (.onnx，运行中切换即刻生效)</label>
+        <select id="vc-rvc-voice"></select>
+
+        <label for="rvc-pitch">变调半音 (<span id="rvc-pitch-val">0</span> st)</label>
+        <input type="range" id="rvc-pitch" min="-12" max="12" step="1" value="0" />
+        <div class="preset-bar">
+          <button type="button" class="preset-btn" data-pitch="-12">女→男 (-12)</button>
+          <button type="button" class="preset-btn" data-pitch="-6">低沉 (-6)</button>
+          <button type="button" class="preset-btn" data-pitch="0">原调 (0)</button>
+          <button type="button" class="preset-btn" data-pitch="6">清亮 (+6)</button>
+          <button type="button" class="preset-btn" data-pitch="12">男→女 (+12)</button>
+        </div>
+
+        <div class="row" style="margin-top:6px;">
+          <div>
+            <label for="rvc-block-ms">分块时长 (ms)</label>
+            <select id="rvc-block-ms">
+              <option value="80">80ms (极速 GPU)</option>
+              <option value="120">120ms (低延迟 GPU)</option>
+              <option value="160" selected>160ms (均衡推荐)</option>
+              <option value="200">200ms (CPU 稳态)</option>
+              <option value="240">240ms (低配 CPU)</option>
+            </select>
+          </div>
+          <div>
+            <label for="rvc-f0-method">F0 音高提取算法</label>
+            <select id="rvc-f0-method">
+              <option value="auto" selected>自动 (CPU→FCPE / GPU→RMVPE)</option>
+              <option value="fcpe">FCPE (极速高质)</option>
+              <option value="rmvpe">RMVPE (高精人声)</option>
+              <option value="dsp">DSP (零依赖离线)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row">
+          <div>
+            <label for="rvc-gate">静音门限 (<span id="rvc-gate-val">-48</span> dBFS)</label>
+            <input type="range" id="rvc-gate" min="-70" max="-20" step="2" value="-48" />
+          </div>
+          <div>
+            <label for="rvc-rms-mix">原声响度融合 (<span id="rvc-rms-val">0.25</span>)</label>
+            <input type="range" id="rvc-rms-mix" min="0" max="1" step="0.05" value="0.25" />
+          </div>
+        </div>
+
+        <div class="tabs" style="margin-top:12px;">
+          <button class="tab-btn active" id="tab-local" type="button">本机声卡 / 虚拟麦克风（推荐）</button>
+          <button class="tab-btn" id="tab-web" type="button">浏览器直连 (WebSocket)</button>
+        </div>
+
+        <!-- Local Audio Bridge -->
+        <div class="tab-panel active" id="panel-local">
+          <label for="local-in-dev">输入设备（物理麦克风）</label>
+          <select id="local-in-dev"></select>
+          <label for="local-out-dev">输出设备（耳机监听 / VB-Cable 虚拟麦克风）</label>
+          <select id="local-out-dev"></select>
+          <div class="row">
+            <button id="btn-local-start">开始实时变声</button>
+            <button id="btn-local-stop" class="danger" disabled>停止</button>
+          </div>
+          <div class="metrics-box" id="local-metrics">状态：未启动</div>
+          <div class="tip">
+            接入游戏 / Discord / OBS / QQ 实时变声：安装 <strong>VB-Audio Virtual Cable</strong> 后，将输出设备选为
+            <code>CABLE Input</code>，并在语音软件中把麦克风选为 <code>CABLE Output</code>。
+          </div>
+        </div>
+
+        <!-- Browser WebSocket Mode -->
+        <div class="tab-panel" id="panel-web">
+          <div class="row">
+            <button id="btn-start">开始浏览器实时变声</button>
+            <button id="btn-stop" class="danger" disabled>停止</button>
+          </div>
+          <button id="btn-flush" class="secondary" disabled>刷新缓冲 (Flush)</button>
+          <div class="metrics-box" id="vc-metrics">状态：未连接</div>
+        </div>
+      </div>
+
+      <!-- Offline Audio Conversion & Voice Library -->
+      <div style="display:grid; gap:14px;">
+        <div class="card">
+          <div class="card-head">
+            <h2>2. 离线音频文件变声试听</h2>
+          </div>
+          <form id="rvc-convert-form">
+            <label>上传待变声人声音频 (wav / flac / ogg / mp3)</label>
+            <input type="file" id="convert-audio-file" accept="audio/*" required />
+            <p class="sub" style="margin-top:6px;">将自动使用左侧当前选中的 RVC 音色、变调半音、F0 算法与响度融合参数进行转换。</p>
+            <div class="row">
+              <button type="submit" id="btn-rvc-convert">开始离线变声试听</button>
+              <a id="link-rvc-download" style="display:none; text-align:center; padding:8px 10px; margin-top:10px; border-radius:8px; background:#29223e; color:#fff; text-decoration:none; font-size:13px; font-weight:600;" download>下载变声 WAV</a>
+            </div>
+          </form>
+          <audio id="rvc-preview-audio" controls style="display:none;"></audio>
+          <div class="metrics-box" id="convert-metrics">状态：上传一段干声录音即可快速试听 RVC 变声效果</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>3. RVC 音色库 (.onnx)</h2>
+            <button class="secondary small" id="btn-refresh-voices">刷新</button>
+          </div>
+          <div id="rvc-voice-list" class="voice-list"></div>
+          <label for="import-rvc-file" style="margin-top:12px;">导入 RVC v2 音色模型 (.onnx)</label>
+          <input type="file" id="import-rvc-file" accept=".onnx" />
+          <div class="row">
+            <input type="text" id="import-rvc-name" placeholder="显示名称 (可选)" />
+            <input type="number" id="import-rvc-pitch" value="0" min="-24" max="24" placeholder="默认变调半音" />
+          </div>
+          <button id="btn-import-rvc" class="secondary">上传导入 RVC .onnx</button>
+          <div class="tip">
+            已有 RVC v2 <code>.pth</code> 权重或想训练专属音色？可使用仓库中的
+            <code>training/rvc/export_onnx.py</code> 无损导出，或运行 <code>training/rvc/train_rvc.py</code> 微调后自动生成 <code>.onnx</code>。
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>运行日志</h2>
+        <button class="secondary small" id="btn-clear-log">清空</button>
+      </div>
+      <pre id="log"></pre>
+    </div>
+  </div>
+
+  <script>
+    const logEl = document.getElementById("log");
+    const rvcVoiceSelect = document.getElementById("vc-rvc-voice");
+    const rvcVoiceListEl = document.getElementById("rvc-voice-list");
+    const rvcPitchInput = document.getElementById("rvc-pitch");
+    const rvcPitchValEl = document.getElementById("rvc-pitch-val");
+    const rvcBlockSelect = document.getElementById("rvc-block-ms");
+    const rvcF0Select = document.getElementById("rvc-f0-method");
+    const rvcGateInput = document.getElementById("rvc-gate");
+    const rvcGateValEl = document.getElementById("rvc-gate-val");
+    const rvcRmsInput = document.getElementById("rvc-rms-mix");
+    const rvcRmsValEl = document.getElementById("rvc-rms-val");
+    const localInSelect = document.getElementById("local-in-dev");
+    const localOutSelect = document.getElementById("local-out-dev");
+    const localMetricsEl = document.getElementById("local-metrics");
+    const btnLocalStart = document.getElementById("btn-local-start");
+    const btnLocalStop = document.getElementById("btn-local-stop");
+
+    const metricsEl = document.getElementById("vc-metrics");
+    const btnStart = document.getElementById("btn-start");
+    const btnStop = document.getElementById("btn-stop");
+    const btnFlush = document.getElementById("btn-flush");
+
+    let ws = null;
+    let audioCtx = null;
+    let micStream = null;
+    let micSource = null;
+    let processor = null;
+    let zeroGain = null;
+    let wsReadyForAudio = false;
+    let lastWsError = "";
+    let outSampleRate = 40000;
+    let nextPlayTime = 0;
+    let localRunning = false;
+    let devicesAvailable = true;
+    let lastEventTs = 0;
+    let dlPollTimer = null;
+    let lastConvertUrl = null;
+
+    function log(msg) {
+      const ts = new Date().toLocaleTimeString();
+      logEl.textContent = `[${ts}] ${msg}\n` + logEl.textContent.slice(0, 8000);
+    }
+
+    async function parseApiResponse(res) {
+      const rawText = await res.text();
+      let data = null;
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText);
+        } catch (_err) {
+          data = null;
+        }
+      }
+      const detail =
+        (data && typeof data === "object" && (data.detail || data.message || data.error)) ||
+        (rawText && rawText.trim().slice(0, 300)) ||
+        `HTTP ${res.status}`;
+      return { ok: res.ok, status: res.status, data, detail };
+    }
+
+    async function ensureAudioContext() {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) throw new Error("当前浏览器不支持 Web Audio API");
+      if (!audioCtx || audioCtx.state === "closed") {
+        try { audioCtx = new AudioCtx({ latencyHint: "interactive" }); } catch { audioCtx = new AudioCtx(); }
+        nextPlayTime = audioCtx.currentTime;
+      }
+      if (audioCtx.state === "suspended") await audioCtx.resume();
+      return audioCtx;
+    }
+
+    document.getElementById("btn-clear-log").onclick = () => { logEl.textContent = ""; };
+
+    function setTab(mode) {
+      document.getElementById("tab-local").classList.toggle("active", mode === "local");
+      document.getElementById("tab-web").classList.toggle("active", mode === "web");
+      document.getElementById("panel-local").classList.toggle("active", mode === "local");
+      document.getElementById("panel-web").classList.toggle("active", mode === "web");
+    }
+    document.getElementById("tab-local").onclick = () => setTab("local");
+    document.getElementById("tab-web").onclick = () => setTab("web");
+
+    function getRvcParamsPayload() {
+      return {
+        f0_up_key: parseFloat(rvcPitchInput.value || "0"),
+        block_ms: parseInt(rvcBlockSelect.value || "160", 10),
+        f0_method: rvcF0Select.value || "auto",
+        noise_gate_db: parseFloat(rvcGateInput.value || "-48"),
+        rms_mix_rate: parseFloat(rvcRmsInput.value || "0.25")
+      };
+    }
+
+    async function pushLiveRvcParams() {
+      const params = getRvcParamsPayload();
+      rvcPitchValEl.textContent = String(params.f0_up_key);
+      rvcGateValEl.textContent = String(params.noise_gate_db);
+      rvcRmsValEl.textContent = String(params.rms_mix_rate);
+      if (localRunning) {
+        try {
+          const res = await fetch("/api/live/rvc-params", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(params)
+          });
+          await parseApiResponse(res);
+        } catch (_e) {}
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "rvc_params", ...params }));
+      }
+    }
+
+    rvcPitchInput.oninput = () => { rvcPitchValEl.textContent = rvcPitchInput.value; };
+    rvcPitchInput.onchange = pushLiveRvcParams;
+    rvcGateInput.oninput = () => { rvcGateValEl.textContent = rvcGateInput.value; };
+    rvcGateInput.onchange = pushLiveRvcParams;
+    rvcRmsInput.oninput = () => { rvcRmsValEl.textContent = rvcRmsInput.value; };
+    rvcRmsInput.onchange = pushLiveRvcParams;
+    rvcBlockSelect.onchange = pushLiveRvcParams;
+    rvcF0Select.onchange = pushLiveRvcParams;
+
+    for (const btn of document.querySelectorAll(".preset-btn")) {
+      btn.onclick = () => {
+        rvcPitchInput.value = btn.dataset.pitch || "0";
+        rvcPitchValEl.textContent = rvcPitchInput.value;
+        pushLiveRvcParams();
+      };
+    }
+
+    async function openOsDir(target) {
+      try {
+        const res = await fetch("/api/system/open-dir", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target })
+        });
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok) { log("打开目录失败: " + parsed.detail); return; }
+        log(`已打开目录: ${parsed.data.path}`);
+      } catch (e) {
+        log("打开目录失败: " + e);
+      }
+    }
+    document.getElementById("btn-open-rvc-voices").onclick = () => openOsDir("rvc_voices");
+    document.getElementById("btn-open-data").onclick = () => openOsDir("data");
+
+    function updatePill(id, text, cls) {
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.textContent = text;
+      el.className = "pill" + (cls ? " " + cls : "");
+    }
+
+    function formatProviderLabel(epOrName) {
+      if (!epOrName) return "CPU";
+      const map = {
+        CUDAExecutionProvider: "GPU (CUDA)",
+        DmlExecutionProvider: "GPU (DirectML)",
+        CoreMLExecutionProvider: "GPU (CoreML)",
+        CPUExecutionProvider: "CPU",
+        cuda: "GPU (CUDA)",
+        dml: "GPU (DirectML)",
+        coreml: "GPU (CoreML)",
+        cpu: "CPU",
+        auto: "自动"
+      };
+      return map[epOrName] || epOrName;
+    }
+
+    async function refreshHealth() {
+      try {
+        const [hRes, sysRes] = await Promise.all([fetch("/api/health"), fetch("/api/system/info")]);
+        const hParsed = await parseApiResponse(hRes);
+        const sysParsed = await parseApiResponse(sysRes);
+        if (!hParsed.ok || !hParsed.data || !sysParsed.ok || !sysParsed.data) {
+          throw new Error(hParsed.detail || sysParsed.detail);
+        }
+        const data = hParsed.data;
+        const sys = sysParsed.data;
+        updatePill("pill-status", `状态: ${data.status} (v${data.version})`, "ok");
+
+        const activeEp = data.active_provider || (sys.resolved_providers && sys.resolved_providers[0]) || sys.provider;
+        const isGpu = activeEp && activeEp !== "CPUExecutionProvider" && activeEp !== "cpu";
+        const provEl = document.getElementById("pill-provider");
+        provEl.textContent = `后端: ${formatProviderLabel(activeEp)}`;
+        provEl.className = isGpu ? "pill ok" : "pill";
+        provEl.title = `配置=${sys.provider}, ORT=${sys.ort_flavor || "unknown"} (${(sys.available_providers || []).join(", ")})`;
+
+        document.getElementById("pill-rss").textContent = `RSS: ${data.rss_mb} MB`;
+        document.getElementById("pill-mode").textContent =
+          sys.is_portable ? "便携模式 (./data)" : (sys.desktop_mode ? "桌面模式" : "服务模式");
+      } catch (e) {
+        log("健康检查失败: " + e);
+      }
+    }
+
+    async function refreshModels() {
+      try {
+        const res = await fetch("/api/models/status");
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok || !parsed.data) throw new Error(parsed.detail);
+        const data = parsed.data;
+        const rvc = data.models && data.models.rvc;
+        const dl = data.download;
+        if (rvc) {
+          updatePill(
+            "m-rvc-base",
+            rvc.contentvec_ready ? "ContentVec-768: 已就绪" : "ContentVec-768: 未下载",
+            rvc.contentvec_ready ? "ok" : "warn"
+          );
+          const f0Parts = [];
+          if (rvc.fcpe_ready) f0Parts.push("FCPE");
+          if (rvc.rmvpe_ready) f0Parts.push("RMVPE");
+          const f0Ready = f0Parts.length > 0;
+          updatePill(
+            "m-rvc-f0",
+            f0Ready ? `音高模型: ${f0Parts.join("+")} 已就绪` : `音高模型: 仅 DSP 回退（建议下载 FCPE）`,
+            f0Ready ? "ok" : "warn"
+          );
+          updatePill(
+            "m-rvc-voices",
+            `已导入 RVC 音色: ${rvc.voice_count} 个`,
+            rvc.voice_count > 0 ? "ok" : "warn"
+          );
+        }
+
+        const btnDl = document.getElementById("btn-download-models");
+        const progWrap = document.getElementById("dl-progress-wrap");
+        const progBar = document.getElementById("dl-progress-bar");
+        const msgEl = document.getElementById("dl-message");
+
+        if (dl.status === "running") {
+          btnDl.disabled = true;
+          progWrap.style.display = "block";
+          progBar.style.width = `${Math.max(3, dl.percent)}%`;
+          msgEl.textContent = `${dl.message} (${dl.percent}%)`;
+          if (!dlPollTimer) dlPollTimer = setInterval(refreshModels, 1200);
+        } else {
+          btnDl.disabled = false;
+          if (dlPollTimer) { clearInterval(dlPollTimer); dlPollTimer = null; }
+          if (dl.status === "completed") {
+            progWrap.style.display = "block";
+            progBar.style.width = "100%";
+            msgEl.textContent = dl.message;
+          } else if (dl.status === "error") {
+            progWrap.style.display = "none";
+            msgEl.textContent = `错误: ${dl.error}`;
+          } else if (rvc && rvc.ready) {
+            progWrap.style.display = "none";
+            msgEl.textContent = "RVC 基础模型与音色已就绪，可直接开始低延迟实时变声。";
+          } else if (rvc && rvc.base_ready) {
+            progWrap.style.display = "none";
+            msgEl.textContent = "RVC 基础模型已就绪，请在右侧「RVC 音色库」上传一个 .onnx 音色模型即可开始变声。";
+          } else {
+            progWrap.style.display = "none";
+            msgEl.textContent = "首次使用请点击右侧按钮一键下载 ContentVec-768 + FCPE 基础模型（约 157 MB）。";
+          }
+        }
+      } catch (e) {
+        log("查询模型状态失败: " + e);
+      }
+    }
+
+    document.getElementById("btn-refresh-models").onclick = refreshModels;
+    document.getElementById("btn-download-models").onclick = async () => {
+      const hq = document.getElementById("chk-rvc-hq").checked;
+      const payload = {
+        audio8_onnx: false,
+        include_registration: false,
+        asr_sensevoice: false,
+        silero_vad: false,
+        rvc_base: true,
+        rvc_hq: hq,
+        use_mirror: document.getElementById("chk-mirror").checked
+      };
+      log("开始后台下载 RVC 基础模型...");
+      try {
+        const res = await fetch("/api/models/download", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok) { log("启动下载失败: " + parsed.detail); return; }
+        await refreshModels();
+      } catch (e) {
+        log("启动下载异常: " + e);
+      }
+    };
+
+    async function refreshDevices() {
+      try {
+        const res = await fetch("/api/devices");
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok || !parsed.data) throw new Error(parsed.detail);
+        const data = parsed.data;
+        const prevIn = localInSelect.value;
+        const prevOut = localOutSelect.value;
+        localInSelect.innerHTML = "";
+        localOutSelect.innerHTML = "";
+
+        if (!data.available) {
+          devicesAvailable = false;
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "未安装本机声卡依赖 (sounddevice)";
+          localInSelect.appendChild(opt);
+          localOutSelect.appendChild(opt.cloneNode(true));
+          btnLocalStart.disabled = true;
+          return;
+        }
+        devicesAvailable = true;
+        btnLocalStart.disabled = localRunning;
+
+        const defaultInOpt = document.createElement("option");
+        defaultInOpt.value = "";
+        defaultInOpt.textContent = "系统默认麦克风";
+        localInSelect.appendChild(defaultInOpt);
+        for (const d of data.inputs) {
+          const opt = document.createElement("option");
+          opt.value = String(d.index);
+          const tags = [];
+          if (d.is_default_input) tags.push("默认");
+          if (d.is_virtual_cable) tags.push("虚拟声卡");
+          const suffix = tags.length ? ` [${tags.join("/")}]` : "";
+          const api = d.hostapi ? ` (${d.hostapi})` : "";
+          opt.textContent = `[${d.index}] ${d.name}${api}${suffix}`;
+          if (opt.value === prevIn) opt.selected = true;
+          localInSelect.appendChild(opt);
+        }
+
+        const defaultOutOpt = document.createElement("option");
+        defaultOutOpt.value = "";
+        defaultOutOpt.textContent = "系统默认扬声器";
+        localOutSelect.appendChild(defaultOutOpt);
+        const sortedOutputs = [...data.outputs].sort((a, b) => Number(b.is_virtual_cable) - Number(a.is_virtual_cable));
+        for (const d of sortedOutputs) {
+          const opt = document.createElement("option");
+          opt.value = String(d.index);
+          const tags = [];
+          if (d.is_virtual_cable) tags.push("推荐:虚拟声卡");
+          if (d.is_default_output) tags.push("默认");
+          const suffix = tags.length ? ` [${tags.join("/")}]` : "";
+          const api = d.hostapi ? ` (${d.hostapi})` : "";
+          opt.textContent = `[${d.index}] ${d.name}${api}${suffix}`;
+          if (opt.value === prevOut) opt.selected = true;
+          localOutSelect.appendChild(opt);
+        }
+      } catch (e) {
+        log("获取音频设备失败: " + e);
+      }
+    }
+    document.getElementById("btn-refresh-devices").onclick = refreshDevices;
+
+    async function refreshRvcVoices() {
+      try {
+        const res = await fetch("/api/rvc/voices");
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok || !parsed.data) return;
+        const voices = parsed.data.voices || [];
+        const prev = rvcVoiceSelect.value;
+        rvcVoiceSelect.innerHTML = "";
+        rvcVoiceListEl.innerHTML = "";
+        if (!voices.length) {
+          const opt = document.createElement("option");
+          opt.value = "";
+          opt.textContent = "暂无 RVC .onnx 音色（请在右侧上传导入）";
+          rvcVoiceSelect.appendChild(opt);
+          const empty = document.createElement("p");
+          empty.className = "sub";
+          empty.textContent = "暂无已导入的 RVC .onnx 音色模型，请点击下方上传，或直接将 .onnx 放入 voices/rvc/ 目录。";
+          rvcVoiceListEl.appendChild(empty);
+          return;
+        }
+        for (const v of voices) {
+          const mb = ((v.size_bytes || 0) / (1024 * 1024)).toFixed(1);
+          const opt = document.createElement("option");
+          opt.value = v.voice_id;
+          opt.textContent = `${v.name} [${v.version} · ${v.sample_rate}Hz] (${v.voice_id}, ${mb}MB)`;
+          if (v.voice_id === prev) opt.selected = true;
+          rvcVoiceSelect.appendChild(opt);
+
+          const row = document.createElement("div");
+          row.className = "voice-item" + (v.voice_id === rvcVoiceSelect.value ? " active" : "");
+          const info = document.createElement("div");
+          const title = document.createElement("strong");
+          title.textContent = v.name;
+          const vidSpan = document.createElement("span");
+          vidSpan.className = "sub";
+          vidSpan.textContent = ` (${v.voice_id})`;
+          const meta = document.createElement("div");
+          meta.className = "sub";
+          meta.textContent = `RVC ${v.version} · ${v.sample_rate}Hz · 默认变调 ${v.default_f0_up_key || 0}st · ${mb} MB`;
+          info.appendChild(title);
+          info.appendChild(vidSpan);
+          info.appendChild(meta);
+          if (v.description) {
+            const desc = document.createElement("div");
+            desc.className = "sub";
+            desc.style.marginTop = "2px";
+            desc.textContent = v.description;
+            info.appendChild(desc);
+          }
+
+          const actions = document.createElement("div");
+          actions.className = "voice-actions";
+          const useBtn = document.createElement("button");
+          useBtn.textContent = "选用";
+          useBtn.className = "secondary small";
+          useBtn.onclick = () => {
+            rvcVoiceSelect.value = v.voice_id;
+            if (typeof v.default_f0_up_key === "number") {
+              rvcPitchInput.value = String(v.default_f0_up_key);
+              rvcPitchValEl.textContent = String(v.default_f0_up_key);
+            }
+            rvcVoiceSelect.dispatchEvent(new Event("change"));
+            log(`已选中 RVC 音色: ${v.name} (${v.voice_id})`);
+          };
+          const delBtn = document.createElement("button");
+          delBtn.textContent = "删除";
+          delBtn.className = "danger small";
+          delBtn.onclick = async () => {
+            try {
+              const dRes = await fetch(`/api/rvc/voices/${encodeURIComponent(v.voice_id)}`, { method: "DELETE" });
+              const dParsed = await parseApiResponse(dRes);
+              if (!dParsed.ok) { log(`删除 RVC 音色失败: ${dParsed.detail}`); return; }
+              log(`已删除 RVC 音色: ${v.voice_id}`);
+              await refreshRvcVoices();
+              await refreshModels();
+            } catch (e) {
+              log(`删除 RVC 音色异常: ${e}`);
+            }
+          };
+          actions.appendChild(useBtn);
+          actions.appendChild(delBtn);
+          row.appendChild(info);
+          row.appendChild(actions);
+          rvcVoiceListEl.appendChild(row);
+        }
+      } catch (e) {
+        log("刷新 RVC 音色列表异常: " + e);
+      }
+    }
+    document.getElementById("btn-refresh-voices").onclick = refreshRvcVoices;
+
+    async function pollLocalStatus() {
+      try {
+        const res = await fetch("/api/live/status");
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok || !parsed.data) return;
+        const st = parsed.data;
+        localRunning = Boolean(st.running);
+        btnLocalStart.disabled = localRunning || !devicesAvailable;
+        btnLocalStop.disabled = !localRunning;
+
+        if (st.running) {
+          let line = `运行中 [RVC] · 音色: ${st.voice_id} · 采样率: ${st.active_input_sample_rate}Hz → ${st.active_output_sample_rate}Hz · 缓冲: ${st.buffered_ms}ms`;
+          if (st.last_metrics) {
+            const m = st.last_metrics;
+            line += ` | 单块推理 ${m.prefill_ms}ms · 估算延迟 ${m.ttfa_ms}ms`;
+          }
+          if (st.rvc_stats) {
+            line += `\nContentVec ${st.rvc_stats.last_contentvec_ms}ms · F0 ${st.rvc_stats.last_f0_ms}ms · NetG ${st.rvc_stats.last_generator_ms}ms · 电平 ${st.rvc_stats.last_rms_db}dB`;
+          }
+          if (st.last_error) line += `\n最近错误: ${st.last_error}`;
+          localMetricsEl.textContent = line;
+        } else {
+          localMetricsEl.textContent = st.last_error ? `已停止 (最近错误: ${st.last_error})` : "状态：未启动";
+        }
+
+        if (Array.isArray(st.events)) {
+          for (const ev of st.events) {
+            if (ev.ts > lastEventTs) {
+              lastEventTs = ev.ts;
+              if (ev.type === "voice_changed") log(`[实时变声] 热切换音色 -> ${ev.voice_id} (预热 ${ev.warm_ms}ms)`);
+              else if (ev.type === "error") log(`[实时变声错误] ${ev.message}`);
+            }
+          }
+        }
+      } catch (_e) {}
+    }
+
+    btnLocalStart.onclick = async () => {
+      const voiceId = rvcVoiceSelect.value;
+      if (!voiceId) { alert("请先在右侧导入一个 RVC .onnx 音色模型"); return; }
+      btnLocalStart.disabled = true;
+      localMetricsEl.textContent = "正在加载 RVC 模型并打开声卡，请稍候...";
+      try {
+        const res = await fetch("/api/live/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            voice_id: voiceId,
+            engine_mode: "rvc",
+            input_device: localInSelect.value,
+            output_device: localOutSelect.value,
+            ...getRvcParamsPayload()
+          })
+        });
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok || !parsed.data) {
+          log("启动实时变声失败: " + parsed.detail);
+          localMetricsEl.textContent = "启动失败: " + parsed.detail;
+          btnLocalStart.disabled = false;
+          return;
+        }
+        const data = parsed.data;
+        log(`实时变声已启动，音色: ${data.voice_id} (${data.active_input_sample_rate}Hz -> ${data.active_output_sample_rate}Hz)`);
+        await pollLocalStatus();
+        await refreshHealth();
+      } catch (e) {
+        log("启动异常: " + e);
+        localMetricsEl.textContent = "启动异常: " + e;
+        btnLocalStart.disabled = false;
+      }
+    };
+
+    btnLocalStop.onclick = async () => {
+      await fetch("/api/live/stop", { method: "POST" });
+      log("已停止本机实时变声");
+      await pollLocalStatus();
+      await refreshHealth();
+    };
+
+    rvcVoiceSelect.onchange = async () => {
+      const vid = rvcVoiceSelect.value;
+      if (!vid) return;
+      if (localRunning) {
+        try {
+          const res = await fetch("/api/live/voice", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ voice_id: vid })
+          });
+          const parsed = await parseApiResponse(res);
+          if (!parsed.ok || !parsed.data) log("热切换 RVC 音色失败: " + parsed.detail);
+          else log(`实时变声已热切换至 ${parsed.data.voice_id} (预热 ${parsed.data.warm_ms}ms)`);
+        } catch (e) {
+          log("热切换异常: " + e);
+        }
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        wsReadyForAudio = false;
+        ws.send(JSON.stringify({ type: "set_voice", voice_id: vid, ...getRvcParamsPayload() }));
+      }
+    };
+
+    // Browser WebSocket RVC Streaming
+    function playPcm16(arrayBuffer, sampleRate) {
+      if (!audioCtx || audioCtx.state === "closed") {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        try { audioCtx = new AudioCtx({ latencyHint: "interactive" }); } catch { audioCtx = new AudioCtx(); }
+      }
+      if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+      const usableBytes = arrayBuffer.byteLength - (arrayBuffer.byteLength % 2);
+      if (usableBytes < 2) return;
+      const int16 = new Int16Array(arrayBuffer, 0, usableBytes / 2);
+      const float32 = new Float32Array(int16.length);
+      for (let i = 0; i < int16.length; i++) float32[i] = int16[i] / 32768.0;
+      const buf = audioCtx.createBuffer(1, float32.length, sampleRate);
+      buf.getChannelData(0).set(float32);
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      if (nextPlayTime < now) nextPlayTime = now + 0.01;
+      src.start(nextPlayTime);
+      nextPlayTime += buf.duration;
+    }
+
+    btnStart.onclick = async () => {
+      const voiceId = rvcVoiceSelect.value;
+      if (!voiceId) { alert("请先导入并选择一个 RVC .onnx 音色模型"); return; }
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        const msg = "浏览器麦克风 API 不可用：请通过 http://127.0.0.1 或 https:// 访问，或切换至「本机声卡」模式。";
+        log(msg);
+        metricsEl.textContent = "状态：" + msg;
+        return;
+      }
+      lastWsError = "";
+      wsReadyForAudio = false;
+      btnStart.disabled = true;
+      btnStop.disabled = false;
+      btnFlush.disabled = true;
+      metricsEl.textContent = "状态：正在初始化音频与麦克风...";
+
+      try {
+        await ensureAudioContext();
+        nextPlayTime = audioCtx.currentTime;
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true }
+        });
+        micSource = audioCtx.createMediaStreamSource(micStream);
+        processor = audioCtx.createScriptProcessor(1024, 1, 1);
+        zeroGain = audioCtx.createGain();
+        zeroGain.gain.value = 0;
+        processor.onaudioprocess = (ev) => {
+          if (!ws || ws.readyState !== WebSocket.OPEN || !wsReadyForAudio) return;
+          const input = ev.inputBuffer.getChannelData(0);
+          const pcm = new Int16Array(input.length);
+          for (let i = 0; i < input.length; i++) {
+            const s = Math.max(-1, Math.min(1, input[i]));
+            pcm[i] = s < 0 ? s * 32768 : s * 32767;
+          }
+          ws.send(pcm.buffer);
+        };
+        micSource.connect(processor);
+        processor.connect(zeroGain);
+        zeroGain.connect(audioCtx.destination);
+      } catch (err) {
+        const msg = "无法获取浏览器麦克风权限: " + err;
+        log(msg);
+        stopVC(msg);
+        return;
+      }
+
+      metricsEl.textContent = "状态：正在连接 WebSocket 并加载 RVC 引擎...";
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const socket = new WebSocket(`${proto}://${location.host}/ws/vc?mode=rvc`);
+      socket.binaryType = "arraybuffer";
+      ws = socket;
+
+      socket.onopen = () => { metricsEl.textContent = "状态：已连接，正在初始化 RVC 变声引擎..."; };
+      socket.onerror = () => {
+        lastWsError = "WebSocket 连接异常，请检查后端日志";
+        log(lastWsError);
+        metricsEl.textContent = "状态：" + lastWsError;
+      };
+      socket.onmessage = async (ev) => {
+        if (ev.data instanceof ArrayBuffer) { playPcm16(ev.data, outSampleRate); return; }
+        if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
+          playPcm16(await ev.data.arrayBuffer(), outSampleRate);
+          return;
+        }
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (_err) { log("收到无法解析的 WebSocket 消息"); return; }
+        if (msg.type === "ready") {
+          outSampleRate = msg.output_sample_rate || 40000;
+          metricsEl.textContent = `状态：正在预热 RVC 音色 (${voiceId})...`;
+          socket.send(JSON.stringify({
+            type: "config",
+            voice_id: voiceId,
+            input_sample_rate: audioCtx ? audioCtx.sampleRate : 16000,
+            ...getRvcParamsPayload()
+          }));
+        } else if (msg.type === "voice_changed") {
+          if (msg.output_sample_rate) outSampleRate = msg.output_sample_rate;
+          wsReadyForAudio = true;
+          btnFlush.disabled = false;
+          metricsEl.textContent = `状态：实时变声中 [RVC] (音色: ${msg.voice_id}, 采样率: ${audioCtx ? audioCtx.sampleRate : 16000}Hz → ${outSampleRate}Hz)`;
+          log(`浏览器实时变声已就绪 [RVC]，音色: ${msg.voice_id} (预热 ${msg.warm_ms}ms)`);
+        } else if (msg.type === "metrics") {
+          metricsEl.textContent = `[RVC] 单块计算: ${msg.prefill_ms}ms | 估算总延迟: ${msg.ttfa_ms}ms | 丢弃帧: ${msg.dropped_segments}`;
+        } else if (msg.type === "error") {
+          lastWsError = msg.message || "未知服务端错误";
+          log(`WebSocket 错误: ${lastWsError}`);
+          metricsEl.textContent = `错误: ${lastWsError}`;
+        }
+      };
+      socket.onclose = (ev) => {
+        if (ws !== socket) return;
+        const reason = lastWsError || (ev.code !== 1000 && ev.code !== 1005 ? `连接关闭 (code=${ev.code})` : "");
+        stopVC(reason);
+      };
+    };
+
+    function stopVC(reasonText = "") {
+      wsReadyForAudio = false;
+      if (processor) { try { processor.disconnect(); } catch (_e) {} processor = null; }
+      if (micSource) { try { micSource.disconnect(); } catch (_e) {} micSource = null; }
+      if (zeroGain) { try { zeroGain.disconnect(); } catch (_e) {} zeroGain = null; }
+      if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
+      if (ws) {
+        const closing = ws;
+        ws = null;
+        closing.onopen = null; closing.onmessage = null; closing.onerror = null; closing.onclose = null;
+        try { closing.close(); } catch (_e) {}
+      }
+      btnStart.disabled = false;
+      btnStop.disabled = true;
+      btnFlush.disabled = true;
+      metricsEl.textContent = reasonText ? `状态：已停止 (${reasonText})` : "状态：已停止";
+    }
+    btnStop.onclick = () => stopVC();
+    btnFlush.onclick = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: "flush" }));
+    };
+
+    // Offline audio file conversion
+    document.getElementById("rvc-convert-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const voiceId = rvcVoiceSelect.value;
+      const fileInput = document.getElementById("convert-audio-file");
+      const file = fileInput.files[0];
+      if (!voiceId) { alert("请先导入并选择一个 RVC .onnx 音色模型"); return; }
+      if (!file) { alert("请先选择一个待变声的音频文件"); return; }
+      const btnConv = document.getElementById("btn-rvc-convert");
+      const convMetrics = document.getElementById("convert-metrics");
+      const player = document.getElementById("rvc-preview-audio");
+      const dlLink = document.getElementById("link-rvc-download");
+      const params = getRvcParamsPayload();
+
+      btnConv.disabled = true;
+      convMetrics.textContent = `正在离线变声 [${voiceId}] (${file.name})...`;
+      log(`开始离线 RVC 变声: ${file.name} -> ${voiceId} (pitch=${params.f0_up_key}st)`);
+      try {
+        const form = new FormData();
+        form.append("audio", file);
+        form.append("voice_id", voiceId);
+        form.append("f0_up_key", String(params.f0_up_key));
+        form.append("rms_mix_rate", String(params.rms_mix_rate));
+        if (params.f0_method && params.f0_method !== "auto") {
+          form.append("f0_method", params.f0_method);
+        }
+        const res = await fetch("/api/rvc/convert", { method: "POST", body: form });
+        if (!res.ok) {
+          const parsed = await parseApiResponse(res);
+          log("离线变声失败: " + parsed.detail);
+          convMetrics.textContent = "转换失败: " + parsed.detail;
+          return;
+        }
+        const blob = await res.blob();
+        if (lastConvertUrl) URL.revokeObjectURL(lastConvertUrl);
+        lastConvertUrl = URL.createObjectURL(blob);
+        player.src = lastConvertUrl;
+        player.style.display = "block";
+        dlLink.href = lastConvertUrl;
+        dlLink.download = `${voiceId}_rvc.wav`;
+        dlLink.style.display = "block";
+        const cvMs = res.headers.get("X-ContentVec-Ms") || "--";
+        const f0Ms = res.headers.get("X-F0-Ms") || "--";
+        const genMs = res.headers.get("X-Generator-Ms") || "--";
+        const totMs = res.headers.get("X-Total-Ms") || "--";
+        convMetrics.textContent = `转换完成 (${(blob.size / 1024).toFixed(1)} KB) | ContentVec ${cvMs}ms · F0 ${f0Ms}ms · NetG ${genMs}ms · 总耗时 ${totMs}ms`;
+        log(`离线变声完成: ${voiceId}_rvc.wav (${totMs}ms)`);
+      } catch (e) {
+        log("离线变声异常: " + e);
+        convMetrics.textContent = "转换异常: " + e;
+      } finally {
+        btnConv.disabled = false;
+      }
+    };
+
+    // Import RVC .onnx voice
+    document.getElementById("btn-import-rvc").onclick = async () => {
+      const file = document.getElementById("import-rvc-file").files[0];
+      if (!file) { alert("请先选择一个 RVC .onnx 音色文件"); return; }
+      const form = new FormData();
+      form.append("file", file);
+      form.append("name", document.getElementById("import-rvc-name").value.trim());
+      form.append("default_f0_up_key", document.getElementById("import-rvc-pitch").value || "0");
+      form.append("overwrite", "true");
+      log(`正在校验并导入 RVC 音色: ${file.name}...`);
+      try {
+        const res = await fetch("/api/rvc/voices/import", { method: "POST", body: form });
+        const parsed = await parseApiResponse(res);
+        if (!parsed.ok || !parsed.data) { log("导入 RVC 音色失败: " + parsed.detail); return; }
+        const v = parsed.data.voice;
+        log(`已导入 RVC 音色: ${v.voice_id} (${v.version}, ${v.sample_rate}Hz)`);
+        document.getElementById("import-rvc-file").value = "";
+        document.getElementById("import-rvc-name").value = "";
+        await refreshRvcVoices();
+        await refreshModels();
+      } catch (e) {
+        log("导入 RVC 音色异常: " + e);
+      }
+    };
+
+    async function bootstrap() {
+      await Promise.all([refreshHealth(), refreshModels(), refreshRvcVoices(), refreshDevices(), pollLocalStatus()]);
+      setInterval(pollLocalStatus, 1000);
+      setInterval(refreshHealth, 6000);
+    }
+    bootstrap();
+  </script>
+</body>
+</html>

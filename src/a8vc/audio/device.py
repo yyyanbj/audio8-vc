@@ -252,3 +252,80 @@ class LocalAudioBridge:
         self._in_stream = None
         self._out_stream = None
         self.playback.clear()
+
+
+class LocalAudioOutput:
+    """Output-only local audio stream for direct TTS playback to speakers or virtual cables."""
+
+    def __init__(
+        self,
+        output_sample_rate: int = 44100,
+        output_device: str | int | None = None,
+        max_seconds: float = 30.0,
+    ) -> None:
+        self.output_sample_rate = output_sample_rate
+        self.output_device = None if output_device == "" else output_device
+        self.active_output_sample_rate = output_sample_rate
+        self.playback = AudioPlaybackQueue(
+            max_seconds=max_seconds, sample_rate=output_sample_rate
+        )
+        self._out_stream: Any = None
+
+    def _query_device_default_sr(self, sd: Any, device: str | int | None) -> int | None:
+        try:
+            info = sd.query_devices(device, "output")
+            sr = int(round(float(info["default_samplerate"])))
+            return sr if sr > 0 else None
+        except Exception:
+            return None
+
+    def start(self) -> None:
+        if self._out_stream is not None:
+            return
+        sd = _import_sounddevice()
+        out_rates = [self.output_sample_rate]
+        dev_out_sr = self._query_device_default_sr(sd, self.output_device)
+        if dev_out_sr and dev_out_sr not in out_rates:
+            out_rates.append(dev_out_sr)
+
+        out_stream = None
+        last_err: Exception | None = None
+        for sr_out in out_rates:
+            self.playback.sample_rate = sr_out
+            self.playback.max_samples = int(self.playback.max_seconds * sr_out)
+
+            def _out_cb(outdata: np.ndarray, frames: int, _time_info: Any, _status: Any) -> None:
+                outdata[:, 0] = self.playback.pop(frames)
+
+            try:
+                out_stream = sd.OutputStream(
+                    samplerate=sr_out,
+                    blocksize=512,
+                    channels=1,
+                    dtype="float32",
+                    device=self.output_device,
+                    callback=_out_cb,
+                )
+                self.active_output_sample_rate = sr_out
+                break
+            except Exception as exc:
+                last_err = exc
+        if out_stream is None:
+            raise RuntimeError(f"Failed to open output audio device: {last_err}") from last_err
+
+        self._out_stream = out_stream
+        try:
+            self._out_stream.start()
+        except Exception:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        if self._out_stream is not None:
+            try:
+                self._out_stream.stop()
+                self._out_stream.close()
+            except Exception:
+                pass
+        self._out_stream = None
+        self.playback.clear()

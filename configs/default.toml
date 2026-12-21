@@ -1,5 +1,9 @@
-# Audio8 Real-Time Voice Changer 默认配置
+# Audio8-VC / Audio8-Speech / Audio8-RVC 默认配置
 # 可复制为 configs/local.toml 或通过环境变量 A8VC_* / CLI 参数覆盖
+
+[app]
+# "full" (开发全量版) | "speech" (Audio8-Speech AI 语音版: TTS + ASR->TTS) | "rvc" (Audio8-RVC 实时语音变声版)
+edition = "full"
 
 [paths]
 model_dir = "models/audio8-tts-0.1b-onnx-int8"

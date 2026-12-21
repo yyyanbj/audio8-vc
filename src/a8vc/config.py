@@ -1,4 +1,4 @@
-"""Configuration schema and loader for Audio8-VC."""
+"""Configuration schema and loader for Audio8-VC / Audio8-Speech / Audio8-RVC."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from a8vc.edition import EDITIONS, EditionId, EditionSpec, detect_active_edition, normalize_edition
 from a8vc.paths import (
     get_data_dir,
     get_default_config_path,
@@ -16,6 +17,10 @@ from a8vc.paths import (
     is_portable_mode,
     resolve_readonly_or_writable_path,
 )
+
+
+class AppMetaConfig(BaseModel):
+    edition: EditionId = "full"
 
 
 class PathsConfig(BaseModel):
@@ -104,6 +109,7 @@ class ServerConfig(BaseModel):
 
 
 class AppConfig(BaseModel):
+    app: AppMetaConfig = Field(default_factory=AppMetaConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
     audio: AudioConfig = Field(default_factory=AudioConfig)
@@ -112,6 +118,10 @@ class AppConfig(BaseModel):
     engine: EngineConfig = Field(default_factory=EngineConfig)
     rvc: RVCConfig = Field(default_factory=RVCConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
+
+    @property
+    def edition_spec(self) -> EditionSpec:
+        return EDITIONS[self.app.edition]
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -128,6 +138,7 @@ def _env_overrides() -> dict[str, Any]:
     """Read lightweight A8VC_* environment overrides."""
     overrides: dict[str, Any] = {}
     mapping = {
+        "A8VC_EDITION": ("app", "edition"),
         "A8VC_MODEL_DIR": ("paths", "model_dir"),
         "A8VC_VOICES_DIR": ("paths", "voices_dir"),
         "A8VC_ASR_MODEL_DIR": ("paths", "asr_model_dir"),
@@ -160,6 +171,8 @@ def _env_overrides() -> dict[str, Any]:
     for env_key, (section, field) in mapping.items():
         val = os.environ.get(env_key)
         if val is not None and val != "":
+            if env_key == "A8VC_EDITION":
+                val = normalize_edition(val)
             overrides.setdefault(section, {})[field] = val
     return overrides
 
@@ -168,6 +181,7 @@ def load_config(
     config_path: str | Path | None = None,
     *,
     desktop: bool = False,
+    edition: str | None = None,
 ) -> AppConfig:
     """Load configuration from TOML file(s) and `A8VC_*` environment variables.
 
@@ -182,33 +196,76 @@ def load_config(
         or is_portable_mode()
         or os.environ.get("A8VC_DATA_DIR", "").strip()
     )
-    data_dir = get_data_dir(desktop=desktop)
 
     data: dict[str, Any] = {}
-    candidates: list[Path] = []
+    base_candidates: list[Path] = []
     if config_path is not None:
-        candidates.append(Path(config_path))
+        base_candidates.append(Path(config_path))
     else:
         default_cfg = get_default_config_path()
         if default_cfg is not None:
-            candidates.append(default_cfg)
+            base_candidates.append(default_cfg)
         local_cfg = Path("configs/local.toml")
         if local_cfg.is_file():
-            candidates.append(local_cfg)
-        if use_data_dir:
-            user_cfg = data_dir / "config.toml"
-            if user_cfg.is_file():
-                candidates.append(user_cfg)
+            base_candidates.append(local_cfg)
 
-    for path in candidates:
+    for path in base_candidates:
         if not path.is_file():
             raise FileNotFoundError(f"Configuration file not found: {path}")
         with path.open("rb") as fh:
             parsed = tomllib.load(fh)
         data = _deep_merge(data, parsed)
 
-    data = _deep_merge(data, _env_overrides())
+    # Resolve edition before determining per-edition user data dir
+    toml_edition = (data.get("app") or {}).get("edition") if isinstance(data.get("app"), dict) else None
+    env_overrides = _env_overrides()
+    env_edition = (env_overrides.get("app") or {}).get("edition")
+
+    if edition is not None and edition.strip():
+        resolved_edition = normalize_edition(edition)
+    elif env_edition:
+        resolved_edition = normalize_edition(str(env_edition))
+    elif isinstance(toml_edition, str) and toml_edition.strip() and toml_edition.strip().lower() != "full":
+        resolved_edition = normalize_edition(toml_edition)
+    else:
+        detected = detect_active_edition()
+        if detected != "full":
+            resolved_edition = detected
+        elif isinstance(toml_edition, str) and toml_edition.strip():
+            resolved_edition = normalize_edition(toml_edition)
+        else:
+            resolved_edition = "full"
+
+    data_dir = get_data_dir(desktop=desktop, edition=resolved_edition)
+    user_port_explicit = False
+    if use_data_dir and config_path is None:
+        user_cfg = data_dir / "config.toml"
+        if user_cfg.is_file():
+            with user_cfg.open("rb") as fh:
+                parsed_user = tomllib.load(fh)
+            if isinstance(parsed_user.get("server"), dict) and "port" in parsed_user["server"]:
+                user_port_explicit = True
+            data = _deep_merge(data, parsed_user)
+
+    if config_path is not None and isinstance(data.get("server"), dict) and "port" in data["server"]:
+        user_port_explicit = True
+    if "port" in (env_overrides.get("server") or {}):
+        user_port_explicit = True
+
+    data = _deep_merge(data, env_overrides)
+    data.setdefault("app", {})["edition"] = resolved_edition
+
+    spec = EDITIONS[resolved_edition]
     cfg = AppConfig.model_validate(data)
+
+    # Enforce edition engine mode and side-by-side default port when not overridden
+    if resolved_edition == "rvc":
+        cfg.engine.mode = "rvc"
+        if not user_port_explicit and cfg.server.port == 8025:
+            cfg.server.port = spec.default_port
+    elif resolved_edition == "speech":
+        if cfg.engine.mode == "rvc":
+            cfg.engine.mode = "cascaded"
 
     if use_data_dir:
         cfg.paths.model_dir = resolve_readonly_or_writable_path(

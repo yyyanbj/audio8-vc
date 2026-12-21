@@ -5,11 +5,12 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from a8vc.voices.format import VoicePack
+if TYPE_CHECKING:
+    from a8vc.voices.format import VoicePack
 
 
 @dataclass(slots=True)

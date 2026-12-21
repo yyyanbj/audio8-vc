@@ -157,6 +157,14 @@ def save_wav(path: str | Path, audio: np.ndarray, sample_rate: int) -> Path:
     return out_path
 
 
+def encode_wav_bytes(audio: np.ndarray, sample_rate: int) -> bytes:
+    """Encode 1D float32 mono audio into in-memory PCM16 RIFF WAV bytes."""
+    mono = np.clip(ensure_mono_float32(audio), -1.0, 1.0)
+    buf = io.BytesIO()
+    sf.write(buf, mono, sample_rate, format="WAV", subtype="PCM_16")
+    return buf.getvalue()
+
+
 def float32_to_pcm16(audio: np.ndarray) -> bytes:
     """Convert float32 [-1, 1] waveform to little-endian signed 16-bit PCM bytes."""
     mono = ensure_mono_float32(audio)

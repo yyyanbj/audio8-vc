@@ -1,9 +1,9 @@
-"""Windows & cross-platform Desktop GUI launcher for Audio8-VC.
+"""Windows & cross-platform Desktop GUI launcher for Audio8-Speech, Audio8-RVC, and Audio8-VC.
 
 Starts the local FastAPI + WebSocket backend on an available localhost port and hosts the
-control panel inside a lightweight native WebView2 window (`pywebview`), with automatic
-Mark-of-the-Web unblocking on Windows portable ZIPs, verified window-shown detection,
-native error reporting, and graceful fallback to the system browser.
+edition-specific control panel inside a lightweight native WebView2 window (`pywebview`),
+with automatic Mark-of-the-Web unblocking on Windows portable ZIPs, verified window-shown
+detection, native error reporting, and graceful fallback to the system browser.
 """
 
 from __future__ import annotations
@@ -29,6 +29,8 @@ from typing import Any
 
 from a8vc import __version__
 from a8vc.config import AppConfig, load_config
+from a8vc.edition import detect_active_edition, get_edition_spec
+from a8vc.ids import A8VOICE_EXT
 from a8vc.paths import (
     get_bundle_dir,
     get_data_dir,
@@ -38,7 +40,6 @@ from a8vc.paths import (
     is_frozen,
 )
 from a8vc.server.app import ServerState, create_app
-from a8vc.voices.format import A8VOICE_EXT
 
 logger = logging.getLogger("a8vc.desktop")
 
@@ -116,7 +117,7 @@ def set_windows_app_id(app_id: str = APP_USER_MODEL_ID) -> None:
 
 
 def show_windows_error_dialog(title: str, message: str) -> None:
-    """Show a native Windows error dialog when `Audio8-VC.exe` (`console=False`) fails to start."""
+    """Show a native Windows error dialog when the GUI executable (`console=False`) fails to start."""
     if sys.platform != "win32":
         return
     if os.environ.get("A8VC_NO_DIALOG", "").strip().lower() in {"1", "true", "yes"}:
@@ -132,15 +133,14 @@ def select_webview_icon(
     *,
     platform: str | None = None,
     frozen: bool | None = None,
+    edition: str | None = None,
 ) -> Path | None:
     """Choose a platform-safe icon argument for `webview.start(icon=...)`.
 
     On Windows, `pywebview`'s WinForms backend constructs `System.Drawing.Icon(path)`,
     which ONLY accepts `.ico` files and raises `System.ArgumentException` inside the .NET
-    STA thread if passed a `.png` file (causing `Audio8-VC.exe` to fail to open).
-    When frozen on Windows, `Audio8-VC.exe` already embeds `audio8_vc.ico` in its PE
-    resources, which `pywebview` extracts natively via `ExtractIconW`; omitting `icon=`
-    there is safest across all .NET Framework versions.
+    STA thread if passed a `.png` file. When frozen on Windows, the executable already embeds
+    its `.ico` in PE resources; omitting `icon=` there is safest across all .NET versions.
     """
     plat = sys.platform if platform is None else platform
     is_frz = is_frozen() if frozen is None else frozen
@@ -148,12 +148,12 @@ def select_webview_icon(
     if plat == "win32":
         if is_frz:
             return None
-        ico = get_icon_path("ico")
+        ico = get_icon_path("ico", edition=edition)
         if ico is not None and ico.suffix.lower() == ".ico" and ico.is_file():
             return ico
         return None
 
-    return get_icon_path("png")
+    return get_icon_path("png", edition=edition)
 
 
 def unblock_windows_bundle_dlls(
@@ -161,13 +161,7 @@ def unblock_windows_bundle_dlls(
     *,
     delete_ads: Callable[[str], bool] | None = None,
 ) -> int:
-    """Strip Windows Mark-of-the-Web (`:Zone.Identifier`) ADS from bundled managed DLLs.
-
-    When users download a Portable ZIP in Edge/Chrome and extract it with Windows Explorer,
-    Windows propagates `:Zone.Identifier` (`ZoneId=3`) onto extracted files. `.NET Framework`
-    refuses to load managed assemblies (`Python.Runtime.dll`, `Microsoft.Web.WebView2.*.dll`)
-    carrying MOTW unless unblocked first.
-    """
+    """Strip Windows Mark-of-the-Web (`:Zone.Identifier`) ADS from bundled managed DLLs."""
     if delete_ads is None:
         if sys.platform != "win32":
             return 0
@@ -286,20 +280,32 @@ def wait_for_server_ready(
 
 
 def _import_associated_voice(state: ServerState, file_arg: str | None) -> str | None:
-    """Import a `.a8voice` file passed via Windows double-click file association."""
+    """Import a `.a8voice` (Speech) or `.onnx` (RVC) voice file passed on startup."""
     if not file_arg:
         return None
     candidate = Path(file_arg)
-    if not candidate.is_file() or candidate.suffix.lower() != A8VOICE_EXT:
+    if not candidate.is_file():
         return None
-    try:
-        pack = state.library.import_bytes(candidate.read_bytes(), overwrite=True)
-        state.active_voice_id = pack.voice_id
-        logger.info("Auto-imported associated voice pack: %s (%s)", pack.voice_id, candidate)
-        return pack.voice_id
-    except Exception as exc:
-        logger.warning("Failed to auto-import %s: %s", candidate, exc)
-        return None
+    suffix = candidate.suffix.lower()
+    if suffix == A8VOICE_EXT and state.library is not None:
+        try:
+            pack = state.library.import_bytes(candidate.read_bytes(), overwrite=True)
+            state.active_voice_id = pack.voice_id
+            logger.info("Auto-imported associated .a8voice pack: %s (%s)", pack.voice_id, candidate)
+            return pack.voice_id
+        except Exception as exc:
+            logger.warning("Failed to auto-import %s: %s", candidate, exc)
+            return None
+    if suffix == ".onnx" and state.rvc_library is not None:
+        try:
+            rvc_pack = state.rvc_library.import_onnx_file(candidate, overwrite=True)
+            state.active_voice_id = rvc_pack.voice_id
+            logger.info("Auto-imported associated RVC .onnx model: %s (%s)", rvc_pack.voice_id, candidate)
+            return rvc_pack.voice_id
+        except Exception as exc:
+            logger.warning("Failed to auto-import RVC model %s: %s", candidate, exc)
+            return None
+    return None
 
 
 def _start_embedded_server(
@@ -383,12 +389,13 @@ def launch_desktop(
     smoke_timeout: float = 30.0,
     smoke_report: str | Path | None = None,
 ) -> int:
-    """Start the local Audio8-VC server and open the desktop GUI window."""
+    """Start the local server and open the edition-specific desktop GUI window."""
     t0 = time.perf_counter()
-    log_file = get_logs_dir(desktop=True) / "a8vc-desktop.log"
+    spec = cfg.edition_spec
+    log_file = get_logs_dir(desktop=True, edition=spec.id) / "a8vc-desktop.log"
     ensure_safe_stdio(log_file)
     configure_desktop_logging(log_file)
-    set_windows_app_id()
+    set_windows_app_id(spec.app_user_model_id)
 
     report_path = Path(smoke_report) if smoke_report else None
     unblocked_dlls = unblock_windows_bundle_dlls()
@@ -404,7 +411,9 @@ def launch_desktop(
     app = create_app(cfg, state=state, desktop_mode=True)
 
     logger.info(
-        "Starting Audio8-VC Desktop v%s at %s (frozen=%s, smoke_test=%s)",
+        "Starting %s [%s] v%s at %s (frozen=%s, smoke_test=%s)",
+        spec.app_name,
+        spec.id,
         __version__,
         url,
         is_frozen(),
@@ -427,6 +436,8 @@ def launch_desktop(
             report_path,
             {
                 "ok": False,
+                "edition": spec.id,
+                "app_name": spec.app_name,
                 "error": f"Backend failed to become ready: {err_detail}",
                 "url": url,
                 "unblocked_dlls": unblocked_dlls,
@@ -436,13 +447,15 @@ def launch_desktop(
         )
         if not smoke_test:
             show_windows_error_dialog(
-                "Audio8-VC 启动失败",
+                f"{spec.app_name} 启动失败",
                 f"本地语音服务启动失败：{err_detail}\n\n日志文件：{log_file}",
             )
         return 1
 
     smoke_state: dict[str, Any] = {
         "ok": False,
+        "edition": spec.id,
+        "app_name": spec.app_name,
         "shown": False,
         "loaded": False,
         "renderer": None,
@@ -469,7 +482,6 @@ def launch_desktop(
             else:
                 try:
                     if smoke_test and sys.platform == "win32":
-                        # Avoid GPU process hangs on headless Windows VMs without a physical GPU
                         os.environ.setdefault(
                             "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
                             "--disable-gpu --no-first-run",
@@ -478,7 +490,7 @@ def launch_desktop(
                     import webview
 
                     window = webview.create_window(
-                        title=f"Audio8-VC 实时变声器 v{__version__}",
+                        title=f"{spec.display_title} v{__version__}",
                         url=url,
                         width=1180,
                         height=820,
@@ -497,14 +509,14 @@ def launch_desktop(
                     except (TypeError, ValueError):
                         start_params = set()
 
-                    icon_file = select_webview_icon()
+                    icon_file = select_webview_icon(edition=spec.id)
                     if icon_file is not None and "icon" in start_params:
                         start_kwargs["icon"] = str(icon_file)
                         smoke_state["icon_passed"] = str(icon_file)
 
                     if "storage_path" in start_params and "private_mode" in start_params:
                         wv_dir_name = f"webview2-smoke-{os.getpid()}" if smoke_test else "webview2"
-                        wv_storage = get_data_dir(desktop=True) / wv_dir_name
+                        wv_storage = get_data_dir(desktop=True, edition=spec.id) / wv_dir_name
                         try:
                             wv_storage.mkdir(parents=True, exist_ok=True)
                             start_kwargs["storage_path"] = str(wv_storage)
@@ -561,8 +573,9 @@ def launch_desktop(
                                             )
                                             if isinstance(parsed, dict):
                                                 last_probe = parsed
+                                                t_str = str(parsed.get("title", ""))
                                                 if (
-                                                    "Audio8-VC" in str(parsed.get("title", ""))
+                                                    (spec.app_name in t_str or "Audio8" in t_str)
                                                     and parsed.get("iconOk")
                                                     and parsed.get("hasStatus")
                                                 ):
@@ -576,8 +589,12 @@ def launch_desktop(
                                     smoke_state["has_status_pill"] = bool(
                                         last_probe.get("hasStatus", False)
                                     )
+                                    title_ok = (
+                                        spec.app_name in smoke_state["js_title"]
+                                        or "Audio8" in smoke_state["js_title"]
+                                    )
                                     smoke_state["ok"] = (
-                                        "Audio8-VC" in smoke_state["js_title"]
+                                        title_ok
                                         and smoke_state["icon_ok"]
                                         and smoke_state["has_status_pill"]
                                     )
@@ -636,31 +653,38 @@ def launch_desktop(
             return 0 if smoke_state["ok"] else 1
 
         if not launched_webview:
-            logger.info("Opening Audio8-VC control panel in default browser: %s", url)
+            logger.info("Opening %s control panel in default browser: %s", spec.app_name, url)
             try:
                 opened = webbrowser.open(url)
                 if not opened:
                     logger.warning("webbrowser.open(%s) returned False", url)
-                print(f"Audio8-VC is running at {url}. Press Ctrl+C to quit.")
+                print(f"{spec.app_name} is running at {url}. Press Ctrl+C to quit.")
                 while server_thread.is_alive():
                     time.sleep(0.5)
             except KeyboardInterrupt:
                 pass
     finally:
-        logger.info("Shutting down Audio8-VC Desktop...")
+        logger.info("Shutting down %s Desktop...", spec.app_name)
         state.close()
         server.should_exit = True
         server_thread.join(timeout=5.0)
     return 0
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(*, default_edition: str | None = None) -> argparse.ArgumentParser:
+    spec = get_edition_spec(default_edition)
     parser = argparse.ArgumentParser(
-        prog="a8vc-desktop",
-        description="Launch the Audio8-VC Windows/Cross-Platform Desktop Voice Changer",
+        prog=f"{spec.cli_name}-desktop",
+        description=f"Launch the {spec.display_title} desktop application",
     )
-    parser.add_argument("--version", action="version", version=f"Audio8-VC {__version__}")
+    parser.add_argument("--version", action="version", version=f"{spec.app_name} {__version__}")
     parser.add_argument("--config", type=str, default=None, help="Optional TOML config file")
+    parser.add_argument(
+        "--edition",
+        choices=["full", "speech", "rvc"],
+        default=default_edition,
+        help="Application edition (speech | rvc | full)",
+    )
     parser.add_argument("--host", type=str, default="127.0.0.1", help="Local bind host")
     parser.add_argument("--port", type=int, default=None, help="Preferred local port")
     parser.add_argument("--voice", type=str, default=None, help="Default active voice_id")
@@ -695,32 +719,34 @@ def _build_parser() -> argparse.ArgumentParser:
         "voice_file",
         nargs="?",
         default=None,
-        help="Optional .a8voice file to auto-import and activate on startup",
+        help="Optional .a8voice (Speech) or .onnx (RVC) file to auto-import on startup",
     )
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, default_edition: str | None = None) -> int:
     multiprocessing.freeze_support()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     is_smoke = "--smoke-test" in raw_argv
     if is_smoke:
         os.environ["A8VC_NO_DIALOG"] = "1"
 
+    active_ed = default_edition or detect_active_edition()
+    spec = get_edition_spec(active_ed)
     try:
-        early_log = get_logs_dir(desktop=True) / "a8vc-desktop.log"
+        early_log = get_logs_dir(desktop=True, edition=spec.id) / "a8vc-desktop.log"
     except Exception:
         early_log = None
     ensure_safe_stdio(early_log)
 
-    parser = _build_parser()
+    parser = _build_parser(default_edition=default_edition)
     args = parser.parse_args(raw_argv)
 
     if args.portable:
         os.environ["A8VC_PORTABLE"] = "1"
 
     try:
-        cfg = load_config(args.config, desktop=True)
+        cfg = load_config(args.config, desktop=True, edition=args.edition or default_edition)
         if args.voice:
             cfg.server.default_voice = args.voice
 
@@ -740,7 +766,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(f"\n[FATAL] Audio8-VC Desktop startup error:\n{tb}\n")
+                fh.write(f"\n[FATAL] {spec.app_name} Desktop startup error:\n{tb}\n")
         except Exception:
             pass
         if args.smoke_report:
@@ -748,16 +774,27 @@ def main(argv: list[str] | None = None) -> int:
                 Path(args.smoke_report),
                 {
                     "ok": False,
+                    "edition": spec.id,
                     "error": f"{type(exc).__name__}: {exc}",
                     "log_file": str(log_path),
                 },
             )
         if not args.smoke_test:
             show_windows_error_dialog(
-                "Audio8-VC 启动失败",
+                f"{spec.app_name} 启动失败",
                 f"启动过程发生未预期错误：{type(exc).__name__}: {exc}\n\n日志文件：{log_path}",
             )
         return 1
+
+
+def main_speech(argv: list[str] | None = None) -> int:
+    """GUI entry point for Audio8-Speech (AI Voice Output edition)."""
+    return main(argv, default_edition="speech")
+
+
+def main_rvc(argv: list[str] | None = None) -> int:
+    """GUI entry point for Audio8-RVC (Real-Time Voice Changer edition)."""
+    return main(argv, default_edition="rvc")
 
 
 if __name__ == "__main__":

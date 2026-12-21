@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "audio8-vc"
-version = "0.3.0"
+version = "0.4.0"
 description = "Low-footprint real-time voice changer built on Edge0-AI Audio8-TTS-0.1B with portable .a8voice packs"
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
@@ -58,6 +58,12 @@ all = [
 windows = [
   "audio8-vc[audio,asr,download,desktop]",
 ]
+windows-speech = [
+  "audio8-vc[audio,asr,download,desktop]",
+]
+windows-rvc = [
+  "audio8-vc[audio,download,desktop]",
+]
 dev = [
   "pytest>=8.0",
   "httpx>=0.27",
@@ -66,9 +72,13 @@ dev = [
 
 [project.scripts]
 a8vc = "a8vc.cli:main"
+a8speech = "a8vc.cli:main_speech"
+a8rvc = "a8vc.cli:main_rvc"
 
 [project.gui-scripts]
 a8vc-desktop = "a8vc.desktop:main"
+a8speech-desktop = "a8vc.desktop:main_speech"
+a8rvc-desktop = "a8vc.desktop:main_rvc"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/a8vc"]

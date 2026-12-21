@@ -6,7 +6,14 @@ import os
 import sys
 from pathlib import Path
 
+from a8vc.edition import get_edition_spec
+
 APP_NAME = "Audio8-VC"
+
+
+def get_app_name(edition: str | None = None) -> str:
+    """Return the product folder/display name for the active edition."""
+    return get_edition_spec(edition).app_name
 
 
 def is_frozen() -> bool:
@@ -42,14 +49,14 @@ def is_portable_mode() -> bool:
     return (exe_dir / "portable.flag").is_file() or (exe_dir / ".portable").is_file()
 
 
-def get_user_data_dir() -> Path:
+def get_user_data_dir(*, edition: str | None = None) -> Path:
     """Return the per-user writable data directory for installed desktop usage.
 
     - Override: `A8VC_DATA_DIR` environment variable
     - Portable mode: `<exe_dir>/data`
-    - Windows: `%LOCALAPPDATA%\\Audio8-VC`
-    - macOS: `~/Library/Application Support/Audio8-VC`
-    - Linux/other: `$XDG_DATA_HOME/Audio8-VC` or `~/.local/share/Audio8-VC`
+    - Windows: `%LOCALAPPDATA%\\<AppName>` (`Audio8-Speech` / `Audio8-RVC` / `Audio8-VC`)
+    - macOS: `~/Library/Application Support/<AppName>`
+    - Linux/other: `$XDG_DATA_HOME/<AppName>` or `~/.local/share/<AppName>`
     """
     override = os.environ.get("A8VC_DATA_DIR", "").strip()
     if override:
@@ -58,22 +65,24 @@ def get_user_data_dir() -> Path:
     if is_portable_mode():
         return (get_executable_dir() / "data").resolve()
 
+    app_name = get_app_name(edition)
+
     if sys.platform == "win32" or os.name == "nt":
         local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
         if local_app_data:
-            return Path(local_app_data) / APP_NAME
-        return Path.home() / "AppData" / "Local" / APP_NAME
+            return Path(local_app_data) / app_name
+        return Path.home() / "AppData" / "Local" / app_name
 
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / APP_NAME
+        return Path.home() / "Library" / "Application Support" / app_name
 
     xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
     if xdg_data:
-        return Path(xdg_data) / APP_NAME
-    return Path.home() / ".local" / "share" / APP_NAME
+        return Path(xdg_data) / app_name
+    return Path.home() / ".local" / "share" / app_name
 
 
-def get_data_dir(*, desktop: bool = False) -> Path:
+def get_data_dir(*, desktop: bool = False, edition: str | None = None) -> Path:
     """Resolve active writable root directory for models, voices, logs, and user config.
 
     When running from source in CLI dev mode (`desktop=False` and not frozen and no
@@ -81,14 +90,14 @@ def get_data_dir(*, desktop: bool = False) -> Path:
     relative paths (`models/`, `voices/`) work unchanged.
     """
     if os.environ.get("A8VC_DATA_DIR", "").strip() or is_portable_mode() or is_frozen() or desktop:
-        data_dir = get_user_data_dir()
+        data_dir = get_user_data_dir(edition=edition)
         data_dir.mkdir(parents=True, exist_ok=True)
         return data_dir
     return Path.cwd()
 
 
-def get_logs_dir(*, desktop: bool = False) -> Path:
-    logs_dir = get_data_dir(desktop=desktop) / "logs"
+def get_logs_dir(*, desktop: bool = False, edition: str | None = None) -> Path:
+    logs_dir = get_data_dir(desktop=desktop, edition=edition) / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     return logs_dir
 
@@ -135,20 +144,33 @@ def get_builtin_voices_dir() -> Path:
     return pkg_builtins
 
 
-def get_icon_path(ext: str = "ico") -> Path | None:
-    """Locate bundled application icon (`.ico`, `.png`, or `.svg`)."""
+def get_icon_path(ext: str = "ico", *, edition: str | None = None) -> Path | None:
+    """Locate bundled application icon (`.ico`, `.png`, or `.svg`), edition-aware."""
     norm_ext = ext.lstrip(".").lower()
-    filename = f"audio8_vc.{norm_ext}"
-    static_name = "favicon.ico" if norm_ext == "ico" else f"icon.{norm_ext}"
-    candidates = [
-        get_bundle_dir() / "assets" / filename,
-        get_static_dir() / static_name,
-        get_bundle_dir() / "packaging" / "windows" / "assets" / filename,
-        get_executable_dir() / "assets" / filename,
-    ]
+    spec = get_edition_spec(edition)
+    basenames: list[str] = [spec.icon_basename]
+    if "audio8_vc" not in basenames:
+        basenames.append("audio8_vc")
+
+    static_names: list[str] = []
+    if spec.id in {"speech", "rvc"}:
+        static_names.append(
+            f"favicon_{spec.id}.ico" if norm_ext == "ico" else f"icon_{spec.id}.{norm_ext}"
+        )
+    static_names.append("favicon.ico" if norm_ext == "ico" else f"icon.{norm_ext}")
+
+    candidates: list[Path] = []
     resolved_parents = Path(__file__).resolve().parents
-    if len(resolved_parents) > 2:
-        candidates.append(resolved_parents[2] / "packaging" / "windows" / "assets" / filename)
+    for base in basenames:
+        filename = f"{base}.{norm_ext}"
+        candidates.append(get_bundle_dir() / "assets" / filename)
+        candidates.append(get_bundle_dir() / "packaging" / "windows" / "assets" / filename)
+        candidates.append(get_executable_dir() / "assets" / filename)
+        if len(resolved_parents) > 2:
+            candidates.append(resolved_parents[2] / "packaging" / "windows" / "assets" / filename)
+    for static_name in static_names:
+        candidates.append(get_static_dir() / static_name)
+
     for path in candidates:
         if path.is_file():
             return path

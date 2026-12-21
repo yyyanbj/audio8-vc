@@ -1,4 +1,4 @@
-"""Command-line interface for Audio8-VC (`a8vc`)."""
+"""Command-line interface for Audio8-VC, Audio8-Speech (`a8speech`), and Audio8-RVC (`a8rvc`)."""
 
 from __future__ import annotations
 
@@ -8,18 +8,12 @@ import sys
 from typing import Any
 
 from a8vc import __version__
-from a8vc.asr.sherpa import create_asr
 from a8vc.audio.device import LocalAudioBridge, list_audio_devices
 from a8vc.audio.io import save_wav
-from a8vc.audio.vad import SpeechSegmenter, create_vad
 from a8vc.config import AppConfig, load_config
+from a8vc.edition import detect_active_edition, get_edition_spec
 from a8vc.engine.base import VCOutputEvent
-from a8vc.engine.cascaded import CascadedVCEngine, RealtimeVCWorker, get_process_rss_mb
-from a8vc.runtime.audio8_onnx import Audio8OnnxRuntime
-from a8vc.voices.catalog import install_builtin_voices, list_builtin_voices
-from a8vc.voices.enroll import VoiceEnroller
-from a8vc.voices.format import verify_voice_pack
-from a8vc.voices.store import VoiceLibrary
+from a8vc.sysinfo import get_process_rss_mb
 
 
 def _is_utf8_stream(stream: Any) -> bool:
@@ -44,18 +38,29 @@ def _print_json(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=not _is_utf8_stream(sys.stdout), indent=2))
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _build_parser(
+    *,
+    prog_edition: str | None = None,
+    default_edition: str | None = None,
+) -> argparse.ArgumentParser:
+    spec = get_edition_spec(prog_edition or default_edition)
     parser = argparse.ArgumentParser(
-        prog="a8vc",
-        description="Audio8-VC: Low-footprint real-time voice changer powered by Edge0-AI Audio8-0.1B",
+        prog=spec.cli_name,
+        description=f"{spec.display_title}: {spec.subtitle}",
     )
-    parser.add_argument("--version", action="version", version=f"a8vc {__version__}")
+    parser.add_argument("--version", action="version", version=f"{spec.cli_name} {__version__}")
     parser.add_argument("--config", type=str, default=None, help="Path to TOML config file")
+    parser.add_argument(
+        "--edition",
+        choices=["full", "speech", "rvc"],
+        default=default_edition,
+        help="Application edition: speech (AI TTS + ASR->TTS), rvc (real-time VC), or full",
+    )
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    # --- voice subcommands ---
-    voice_p = sub.add_parser("voice", help="Manage portable .a8voice voice packs")
+    # --- voice subcommands (speech / full) ---
+    voice_p = sub.add_parser("voice", help="Manage portable .a8voice voice packs (Speech edition)")
     voice_sub = voice_p.add_subparsers(dest="voice_cmd", required=True)
 
     voice_sub.add_parser("list", help="List installed .a8voice voice packs")
@@ -119,16 +124,25 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # --- info ---
     info_p = sub.add_parser(
-        "info", help="Show runtime configuration, GPU/ONNX providers, paths, and model status"
+        "info", help="Show edition, runtime configuration, GPU/ONNX providers, paths, and model status"
     )
     info_p.add_argument("--json", action="store_true", dest="as_json", help="Output machine-readable JSON")
 
     # --- synth ---
-    synth_p = sub.add_parser("synth", help="Synthesize a test WAV using a .a8voice pack")
+    synth_p = sub.add_parser("synth", help="Synthesize a test WAV using a .a8voice pack (Speech edition)")
     synth_p.add_argument("--voice", required=True, help="Voice ID or path to .a8voice")
     synth_p.add_argument("--text", required=True, help="Target text to synthesize")
     synth_p.add_argument("--out", required=True, help="Output WAV path")
     synth_p.add_argument("--seed", type=int, default=None, help="Optional RNG seed")
+
+    # --- speak ---
+    speak_p = sub.add_parser(
+        "speak", help="Stream TTS directly to a local speaker or VB-Cable virtual microphone (Speech edition)"
+    )
+    speak_p.add_argument("--voice", required=True, help="Voice ID or path to .a8voice")
+    speak_p.add_argument("--text", required=True, help="Target text to speak")
+    speak_p.add_argument("--output-device", default="", help="Output device index or name (e.g. VB-Cable)")
+    speak_p.add_argument("--seed", type=int, default=None, help="Optional RNG seed")
 
     # --- benchmark ---
     bench_p = sub.add_parser("benchmark", help="Benchmark cold vs prefix-cached TTFA, RTF, stalls & RAM")
@@ -172,7 +186,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=["cascaded", "rvc"],
         default=None,
-        help="Voice conversion engine mode (default from config; 'rvc' for 100~300ms streaming)",
+        help="Engine mode (default from edition/config: 'cascaded' for Speech, 'rvc' for RVC)",
     )
     live_p.add_argument("--pitch", type=float, default=None, help="RVC pitch shift in semitones (e.g. +12)")
     live_p.add_argument("--block-ms", type=int, default=None, help="RVC streaming block duration (ms)")
@@ -218,8 +232,15 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- serve ---
     serve_p = sub.add_parser("serve", help="Start HTTP + WebSocket streaming server and Web UI")
     serve_p.add_argument("--host", default=None, help="Bind host (default from config)")
-    serve_p.add_argument("--port", type=int, default=None, help="Bind port (default from config)")
+    serve_p.add_argument("--port", type=int, default=None, help="Bind port (default from edition/config)")
     serve_p.add_argument("--voice", default=None, help="Default active voice ID")
+    serve_p.add_argument(
+        "--edition",
+        choices=["full", "speech", "rvc"],
+        default=None,
+        dest="serve_edition",
+        help="Override edition for this server instance",
+    )
 
     # --- desktop ---
     desk_p = sub.add_parser(
@@ -228,6 +249,13 @@ def _build_parser() -> argparse.ArgumentParser:
     desk_p.add_argument("--host", default="127.0.0.1", help="Local bind host")
     desk_p.add_argument("--port", type=int, default=None, help="Preferred local port")
     desk_p.add_argument("--voice", default=None, help="Default active voice ID")
+    desk_p.add_argument(
+        "--edition",
+        choices=["full", "speech", "rvc"],
+        default=None,
+        dest="desktop_edition",
+        help="Override edition for desktop window (speech | rvc | full)",
+    )
     desk_p.add_argument(
         "--portable",
         action="store_true",
@@ -242,13 +270,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "voice_file",
         nargs="?",
         default=None,
-        help="Optional .a8voice file to auto-import on launch",
+        help="Optional .a8voice (Speech) or .onnx (RVC) file to auto-import on launch",
     )
 
     # --- download ---
-    dl_p = sub.add_parser(
-        "download", help="Download Audio8-0.1B ONNX INT8, SenseVoice ASR, and Silero VAD models"
-    )
+    dl_p = sub.add_parser("download", help="Download runtime models for the active edition")
     dl_p.add_argument("--audio8-onnx", action="store_true", help="Download Audio8-0.1B ONNX INT8")
     dl_p.add_argument(
         "--no-registration",
@@ -271,7 +297,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--all",
         action="store_true",
         dest="download_all",
-        help="Download full Track 1 stack (Audio8 ONNX + Registration + SenseVoice ASR + Silero VAD)",
+        help="Download full recommended stack for the active edition",
     )
     dl_p.add_argument(
         "--mirror",
@@ -283,14 +309,14 @@ def _build_parser() -> argparse.ArgumentParser:
     # --- self-check ---
     sc_p = sub.add_parser(
         "self-check",
-        help="Run offline runtime & packaging verification (ORT, sherpa-onnx, VAD, WebSocket, voices)",
+        help="Run offline runtime & packaging verification for the active edition",
     )
     sc_p.add_argument("--json", action="store_true", dest="as_json", help="Output JSON report")
 
     # --- lint ---
     lint_p = sub.add_parser(
         "lint",
-        help="Run extensible Audio8-VC repository lint suite (CI, packaging, ABI, runtime, API, WebUI)",
+        help="Run extensible repository lint suite (CI, packaging, ABI, runtime, API, WebUI, editions)",
     )
     lint_p.add_argument("--root", type=str, default=None, help="Repository root directory")
     lint_p.add_argument("--select", type=str, default="", help="Comma-separated rule IDs/prefixes")
@@ -312,14 +338,37 @@ def _parse_device_arg(value: str) -> str | int:
         return value
 
 
+def _require_speech_edition(cfg: AppConfig, command_label: str) -> None:
+    if not cfg.edition_spec.enable_speech:
+        raise SystemExit(
+            f"Error: `{command_label}` is part of Audio8-Speech (AI voice edition) and is not "
+            f"included in {cfg.edition_spec.app_name}. Use `a8speech` or `--edition speech`."
+        )
+
+
+def _require_rvc_edition(cfg: AppConfig, command_label: str) -> None:
+    if not cfg.edition_spec.enable_rvc:
+        raise SystemExit(
+            f"Error: `{command_label}` is part of Audio8-RVC (real-time VC edition) and is not "
+            f"included in {cfg.edition_spec.app_name}. Use `a8rvc` or `--edition rvc`."
+        )
+
+
 def _cmd_voice(args: argparse.Namespace, cfg: AppConfig) -> int:
+    _require_speech_edition(cfg, f"voice {args.voice_cmd}")
+    from a8vc.asr.sherpa import create_asr
+    from a8vc.voices.catalog import install_builtin_voices, list_builtin_voices
+    from a8vc.voices.enroll import VoiceEnroller
+    from a8vc.voices.format import save_voice_pack, verify_voice_pack
+    from a8vc.voices.store import VoiceLibrary
+
     lib = VoiceLibrary(cfg.paths.voices_dir)
 
     if args.voice_cmd == "list":
         voices = lib.list_voices()
         if not voices:
             print(f"No .a8voice packs found in {lib.root}")
-            print("Tip: run `a8vc voice install-builtins` to install bundled open-source preset voices.")
+            print("Tip: run `a8speech voice install-builtins` to install bundled open-source preset voices.")
             return 0
         for item in voices:
             if "error" in item:
@@ -398,8 +447,6 @@ def _cmd_voice(args: argparse.Namespace, cfg: AppConfig) -> int:
             tags=tags,
         )
         if args.out:
-            from a8vc.voices.format import save_voice_pack
-
             out_path = save_voice_pack(pack, args.out)
         else:
             out_path = lib.save(pack, overwrite=args.overwrite)
@@ -449,6 +496,10 @@ def _cmd_devices() -> int:
 
 
 def _cmd_synth(args: argparse.Namespace, cfg: AppConfig) -> int:
+    _require_speech_edition(cfg, "synth")
+    from a8vc.runtime.audio8_onnx import Audio8OnnxRuntime
+    from a8vc.voices.store import VoiceLibrary
+
     lib = VoiceLibrary(cfg.paths.voices_dir)
     pack = lib.load(args.voice)
     rt = Audio8OnnxRuntime(cfg.paths.model_dir, cfg.runtime)
@@ -464,7 +515,50 @@ def _cmd_synth(args: argparse.Namespace, cfg: AppConfig) -> int:
     return 0
 
 
+def _cmd_speak(args: argparse.Namespace, cfg: AppConfig) -> int:
+    _require_speech_edition(cfg, "speak")
+    import time
+
+    from a8vc.engine.tts_output import LocalTTSOutputManager
+    from a8vc.runtime.audio8_onnx import Audio8OnnxRuntime
+    from a8vc.voices.store import VoiceLibrary
+
+    lib = VoiceLibrary(cfg.paths.voices_dir)
+    rt = Audio8OnnxRuntime(cfg.paths.model_dir, cfg.runtime)
+    out_dev = _parse_device_arg(args.output_device) or cfg.audio.output_device
+    mgr = LocalTTSOutputManager(
+        cfg,
+        get_synthesizer=lambda: rt,
+        load_voice=lib.load,
+    )
+    try:
+        mgr.speak(
+            text=args.text,
+            voice_id=args.voice,
+            output_device=out_dev,
+            seed=args.seed,
+        )
+        while mgr.status()["speaking"]:
+            time.sleep(0.05)
+        st = mgr.status()
+        if st["last_error"]:
+            print(f"TTS speak error: {st['last_error']}", file=sys.stderr)
+            return 1
+        print(
+            f"Spoke via local output ({st['active_output_sample_rate']}Hz): "
+            f"ttfa={st['ttfa_ms']}ms prefill={st['prefill_ms']}ms cache_hit={st['cache_hit']}"
+        )
+        return 0
+    finally:
+        mgr.stop()
+        rt.close()
+
+
 def _cmd_benchmark(args: argparse.Namespace, cfg: AppConfig) -> int:
+    _require_speech_edition(cfg, "benchmark")
+    from a8vc.runtime.audio8_onnx import Audio8OnnxRuntime
+    from a8vc.voices.store import VoiceLibrary
+
     rt_cfg = cfg.runtime.model_copy(deep=True)
     if args.provider is not None:
         rt_cfg.provider = args.provider
@@ -589,6 +683,7 @@ def _cmd_benchmark(args: argparse.Namespace, cfg: AppConfig) -> int:
 
 
 def _cmd_rvc(args: argparse.Namespace, cfg: AppConfig) -> int:
+    _require_rvc_edition(cfg, f"rvc {args.rvc_cmd}")
 
     import numpy as np
 
@@ -603,7 +698,7 @@ def _cmd_rvc(args: argparse.Namespace, cfg: AppConfig) -> int:
         voices = store.list_voices()
         if not voices:
             print(f"No RVC .onnx voice models found in {store.root}")
-            print("Tip: run `a8vc rvc import <model.onnx>` or train one with `training/rvc/train_rvc.py`.")
+            print("Tip: run `a8rvc rvc import <model.onnx>` or train one with `training/rvc/train_rvc.py`.")
             return 0
         for v in voices:
             mb = v["size_bytes"] / (1024 * 1024)
@@ -674,7 +769,6 @@ def _cmd_rvc(args: argparse.Namespace, cfg: AppConfig) -> int:
             sr = 16000
             block_n = int(round(cfg.rvc.block_ms * sr / 1000.0))
             n_blocks = max(3, int(args.blocks))
-            # Synthetic voiced harmonic stream (220 Hz + harmonics)
             total_n = block_n * n_blocks
             t = np.arange(total_n, dtype=np.float32) / sr
             sig = (
@@ -685,12 +779,10 @@ def _cmd_rvc(args: argparse.Namespace, cfg: AppConfig) -> int:
 
             compute_ms_list: list[float] = []
             total_lat_list: list[float] = []
-            out_chunks: list[np.ndarray] = []
             for idx in range(n_blocks):
                 blk = sig[idx * block_n : (idx + 1) * block_n]
                 for ev in engine.process_audio(blk, sr):
-                    out_chunks.append(ev.audio)
-                    if idx >= 1:  # exclude cold block 0
+                    if idx >= 1:
                         compute_ms_list.append(ev.prefill_ms)
                         total_lat_list.append(ev.ttfa_ms)
 
@@ -734,7 +826,13 @@ def _cmd_rvc(args: argparse.Namespace, cfg: AppConfig) -> int:
 
 
 def _cmd_live(args: argparse.Namespace, cfg: AppConfig) -> int:
-    mode = (args.mode or cfg.engine.mode or "cascaded").strip().lower()
+    spec = cfg.edition_spec
+    mode = (args.mode or cfg.engine.mode or spec.default_engine_mode).strip().lower()
+    if mode == "rvc":
+        _require_rvc_edition(cfg, "live --mode rvc")
+    else:
+        _require_speech_edition(cfg, "live --mode cascaded")
+
     in_dev = _parse_device_arg(args.input_device) or cfg.audio.input_device
     out_dev = _parse_device_arg(args.output_device) or cfg.audio.output_device
 
@@ -784,7 +882,7 @@ def _cmd_live(args: argparse.Namespace, cfg: AppConfig) -> int:
         print("RVC live voice changer started! Commands: '<voice_id>', 'pitch <semitones>', 'list', 'stats', 'q'.")
         try:
             while True:
-                cmd = input("a8vc[rvc]> ").strip()
+                cmd = input(f"{spec.cli_name}[rvc]> ").strip()
                 if cmd in {"q", "quit", "exit"}:
                     break
                 if cmd == "list":
@@ -818,6 +916,12 @@ def _cmd_live(args: argparse.Namespace, cfg: AppConfig) -> int:
             rvc_worker.stop()
             rvc_rt.close()
         return 0
+
+    from a8vc.asr.sherpa import create_asr
+    from a8vc.audio.vad import SpeechSegmenter, create_vad
+    from a8vc.engine.cascaded import CascadedVCEngine, RealtimeVCWorker
+    from a8vc.runtime.audio8_onnx import Audio8OnnxRuntime
+    from a8vc.voices.store import VoiceLibrary
 
     lib = VoiceLibrary(cfg.paths.voices_dir)
     initial_pack = lib.load(args.voice)
@@ -855,7 +959,7 @@ def _cmd_live(args: argparse.Namespace, cfg: AppConfig) -> int:
             bridge.playback.push(event.audio, source_sr=event.sample_rate)
         if event.is_final:
             print(
-                f"[VC {event.voice_id}] prefill={event.prefill_ms:.0f}ms "
+                f"[Speech {event.voice_id}] prefill={event.prefill_ms:.0f}ms "
                 f"({'cached' if event.cache_hit else 'cold'}) ttfa={event.ttfa_ms:.0f}ms",
                 flush=True,
             )
@@ -876,10 +980,10 @@ def _cmd_live(args: argparse.Namespace, cfg: AppConfig) -> int:
 
     worker.start()
     bridge.start()
-    print("Live voice changer started! Type a voice_id to hot-switch, 'list' to view voices, or 'q' to quit.")
+    print("Live ASR->TTS started! Type a voice_id to hot-switch, 'list' to view voices, or 'q' to quit.")
     try:
         while True:
-            cmd = input("a8vc> ").strip()
+            cmd = input(f"{spec.cli_name}> ").strip()
             if cmd in {"q", "quit", "exit"}:
                 break
             if cmd == "list":
@@ -920,19 +1024,21 @@ def _cmd_serve(args: argparse.Namespace, cfg: AppConfig) -> int:
         cfg.server.default_voice = args.voice
 
     app = create_app(cfg)
-    print(f"Starting Audio8-VC server at http://{cfg.server.host}:{cfg.server.port}")
+    spec = cfg.edition_spec
+    print(f"Starting {spec.display_title} [{spec.id}] at http://{cfg.server.host}:{cfg.server.port}")
     uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, log_level="info")
     return 0
 
 
-def _cmd_desktop(args: argparse.Namespace) -> int:
+def _cmd_desktop(args: argparse.Namespace, *, edition: str | None = None) -> int:
     import os
 
     from a8vc.desktop import launch_desktop
 
     if args.portable:
         os.environ["A8VC_PORTABLE"] = "1"
-    cfg = load_config(args.config, desktop=True)
+    resolved_ed = getattr(args, "desktop_edition", None) or edition
+    cfg = load_config(args.config, desktop=True, edition=resolved_ed)
     if args.voice:
         cfg.server.default_voice = args.voice
     return launch_desktop(
@@ -957,13 +1063,22 @@ def _cmd_download(args: argparse.Namespace, cfg: AppConfig) -> int:
         inspect_models,
     )
 
-    want_audio8 = bool(args.audio8_onnx or args.download_all)
-    want_asr = bool(args.asr_sensevoice or args.download_all)
-    want_vad = bool(args.silero_vad or args.download_all)
-    want_rvc = bool(args.rvc or args.rvc_hq)
+    spec = cfg.edition_spec
+    want_audio8 = bool(spec.enable_speech and (args.audio8_onnx or args.download_all))
+    want_asr = bool(spec.enable_speech and (args.asr_sensevoice or args.download_all))
+    want_vad = bool(spec.enable_speech and (args.silero_vad or args.download_all))
+    want_rvc = bool(
+        spec.enable_rvc
+        and (args.rvc or args.rvc_hq or (args.download_all and not spec.enable_speech))
+    )
     if not any([want_audio8, want_asr, want_vad, want_rvc]):
         _print_json(inspect_models(cfg))
-        print("\nTip: run `a8vc download --rvc` (ultra-low-latency RVC) or `a8vc download --all` (Audio8-TTS).")
+        if spec.id == "rvc":
+            print("\nTip: run `a8rvc download --rvc` (or `--rvc-hq` for GPU FP32).")
+        elif spec.id == "speech":
+            print("\nTip: run `a8speech download --all` (Audio8-0.1B + SenseVoice ASR + Silero VAD).")
+        else:
+            print("\nTip: run `a8vc download --rvc` (real-time RVC) or `a8vc download --all` (Audio8-TTS).")
         return 0
 
     endpoint = args.hf_endpoint.strip() or (HF_MIRROR_ENDPOINT if args.mirror else None)
@@ -1003,26 +1118,32 @@ def _cmd_info(args: argparse.Namespace, cfg: AppConfig) -> int:
     from a8vc.paths import get_data_dir, is_frozen, is_portable_mode
     from a8vc.runtime.providers import probe_provider_info
 
+    spec = cfg.edition_spec
     provider_info = probe_provider_info(cfg.runtime.provider)
     models = inspect_models(cfg)
     payload = {
         "version": __version__,
+        "edition": spec.id,
+        "app_name": spec.app_name,
+        "capabilities": spec.capabilities,
         "platform": sys.platform,
         "platform_release": platform.platform(),
         "is_frozen": is_frozen(),
         "is_portable": is_portable_mode(),
-        "data_dir": str(get_data_dir()),
+        "data_dir": str(get_data_dir(edition=spec.id)),
         "configured_provider": cfg.runtime.provider,
-        "asr_provider": cfg.asr.provider,
+        "asr_provider": cfg.asr.provider if spec.enable_speech else None,
         **provider_info,
         "models_ready_for_vc": models["ready_for_vc"],
+        "models_ready_for_rvc": models["ready_for_rvc"],
+        "models_ready_for_rvc_base": models["ready_for_rvc_base"],
         "models": models,
     }
     if args.as_json:
         _print_json(payload)
         return 0
 
-    print(f"Audio8-VC v{payload['version']} ({payload['platform_release']})")
+    print(f"{spec.app_name} [{spec.id}] v{payload['version']} ({payload['platform_release']})")
     print(f"  Frozen / Portable   : frozen={payload['is_frozen']} portable={payload['is_portable']}")
     print(f"  Data dir            : {payload['data_dir']}")
     print(f"  Configured provider : runtime={payload['configured_provider']} asr={payload['asr_provider']}")
@@ -1031,7 +1152,10 @@ def _cmd_info(args: argparse.Namespace, cfg: AppConfig) -> int:
     print(f"  Resolved providers  : {', '.join(payload['resolved_providers'])}")
     if payload["cuda_dll_dirs"]:
         print(f"  Detected CUDA dirs  : {', '.join(payload['cuda_dll_dirs'])}")
-    print(f"  Models ready for VC : {payload['models_ready_for_vc']}")
+    if spec.enable_speech:
+        print(f"  Models ready (Speech): tts={models['ready_for_tts']} asr_tts={models['ready_for_vc']}")
+    if spec.enable_rvc:
+        print(f"  Models ready (RVC)   : base={models['ready_for_rvc_base']} full={models['ready_for_rvc']}")
     return 0
 
 
@@ -1043,8 +1167,9 @@ def _cmd_self_check(args: argparse.Namespace, cfg: AppConfig) -> int:
         _print_json(report)
         return 0 if report["ok"] else 1
 
+    spec = cfg.edition_spec
     print(
-        f"Audio8-VC self-check: {report['passed']}/{report['total']} passed "
+        f"{spec.app_name} [{spec.id}] self-check: {report['passed']}/{report['total']} passed "
         f"({'OK' if report['ok'] else 'FAILED'})"
     )
     for item in report["checks"]:
@@ -1059,16 +1184,20 @@ def _cmd_lint(args: argparse.Namespace) -> int:
     return run_lint_cli(args)
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, default_edition: str | None = None) -> int:
     _configure_stdio()
-    parser = _build_parser()
+    prog_edition = default_edition or detect_active_edition()
+    parser = _build_parser(prog_edition=prog_edition, default_edition=default_edition)
     args = parser.parse_args(argv)
+    resolved_edition = args.edition or default_edition
+
     if args.command == "desktop":
-        return _cmd_desktop(args)
+        return _cmd_desktop(args, edition=resolved_edition)
     if args.command == "lint":
         return _cmd_lint(args)
 
-    cfg = load_config(args.config)
+    serve_ed = getattr(args, "serve_edition", None)
+    cfg = load_config(args.config, edition=serve_ed or resolved_edition)
 
     if args.command == "voice":
         return _cmd_voice(args, cfg)
@@ -1080,6 +1209,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_self_check(args, cfg)
     if args.command == "synth":
         return _cmd_synth(args, cfg)
+    if args.command == "speak":
+        return _cmd_speak(args, cfg)
     if args.command == "benchmark":
         return _cmd_benchmark(args, cfg)
     if args.command == "live":
@@ -1091,6 +1222,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "download":
         return _cmd_download(args, cfg)
     return 1
+
+
+def main_speech(argv: list[str] | None = None) -> int:
+    """Entry point for `a8speech` (Audio8-Speech AI Voice Output edition)."""
+    return main(argv, default_edition="speech")
+
+
+def main_rvc(argv: list[str] | None = None) -> int:
+    """Entry point for `a8rvc` (Audio8-RVC Real-Time Voice Changer edition)."""
+    return main(argv, default_edition="rvc")
 
 
 if __name__ == "__main__":

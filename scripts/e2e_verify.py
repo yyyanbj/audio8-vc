@@ -427,22 +427,27 @@ def _phase_cli_checks(
     cli_cmd: list[str],
     env: dict[str, str],
     *,
+    edition: str,
     expected_provider: str,
     expected_ort_version: str,
     expect_portable: bool,
 ) -> dict[str, Any]:
-    print("[Phase 1] Running CLI verification (--version, info, self-check, builtins)...")
+    print(f"[Phase 1] Running CLI verification (edition={edition}: --version, info, self-check)...")
     ver = _run_cmd([*cli_cmd, "--version"], env=env, timeout=30.0)
     version_str = ver.stdout.strip()
     print(f"  --version -> {version_str}")
 
     info_proc = _run_cmd([*cli_cmd, "info", "--json"], env=env, timeout=60.0)
     info = json.loads(info_proc.stdout)
+    if edition != "full" and info.get("edition") != edition:
+        raise AssertionError(
+            f"edition mismatch: expected {edition!r}, got {info.get('edition')!r}"
+        )
     if info.get("configured_provider") != expected_provider:
         raise AssertionError(
             f"configured_provider mismatch: expected {expected_provider!r}, got {info.get('configured_provider')!r}"
         )
-    if info.get("asr_provider") != "cpu":
+    if edition != "rvc" and info.get("asr_provider") != "cpu":
         raise AssertionError(f"asr_provider mismatch: expected 'cpu', got {info.get('asr_provider')!r}")
     if expected_ort_version and info.get("ort_version") != expected_ort_version:
         raise AssertionError(
@@ -453,42 +458,56 @@ def _phase_cli_checks(
             f"is_portable mismatch: expected {expect_portable}, got {info.get('is_portable')}"
         )
     models = info.get("models") or {}
-    if not info.get("models_ready_for_vc"):
-        raise AssertionError(f"Expected models_ready_for_vc=True, got models={models}")
-    if not (models.get("silero_vad") or {}).get("ready"):
-        raise AssertionError(f"Expected silero_vad ready=True, got models={models}")
+    if edition == "rvc":
+        if not info.get("models_ready_for_rvc_base"):
+            raise AssertionError(f"Expected models_ready_for_rvc_base=True, got models={models}")
+    else:
+        if not info.get("models_ready_for_vc"):
+            raise AssertionError(f"Expected models_ready_for_vc=True, got models={models}")
+        if not (models.get("silero_vad") or {}).get("ready"):
+            raise AssertionError(f"Expected silero_vad ready=True, got models={models}")
     print(
-        f"  info --json -> provider={info['configured_provider']}, ort={info['ort_version']}, "
-        f"portable={info['is_portable']}, data_dir={info['data_dir']}"
+        f"  info --json -> edition={info.get('edition')}, provider={info['configured_provider']}, "
+        f"ort={info['ort_version']}, portable={info['is_portable']}, data_dir={info['data_dir']}"
     )
 
     sc_proc = _run_cmd([*cli_cmd, "self-check", "--json"], env=env, timeout=90.0)
     sc = json.loads(sc_proc.stdout)
-    if not sc.get("ok") or sc.get("failed", 1) != 0 or sc.get("total", 0) < 8:
+    min_checks = 5 if edition == "rvc" else 8
+    if not sc.get("ok") or sc.get("failed", 1) != 0 or sc.get("total", 0) < min_checks:
         raise AssertionError(f"self-check failed: {sc}")
     print(f"  self-check -> {sc['passed']}/{sc['total']} passed")
 
-    # Also verify non-JSON and legacy CP1252 pipe output (catches Windows codepage CJK crashes)
-    _run_cmd([*cli_cmd, "voice", "builtins"], env=env, timeout=30.0)
-    cp1252_env = {**env, "PYTHONIOENCODING": "cp1252"}
-    _run_cmd([*cli_cmd, "voice", "builtins"], env=cp1252_env, timeout=30.0)
-    bi_cp1252 = _run_cmd([*cli_cmd, "voice", "builtins", "--json"], env=cp1252_env, timeout=30.0)
-    builtins_cp1252 = json.loads(bi_cp1252.stdout)
-    if len(builtins_cp1252) < 15:
-        raise AssertionError(f"CP1252 builtins JSON mismatch: got {len(builtins_cp1252)}")
+    builtins_count = 0
+    if edition != "rvc":
+        # Verify non-JSON and legacy CP1252 pipe output (catches Windows codepage CJK crashes)
+        _run_cmd([*cli_cmd, "voice", "builtins"], env=env, timeout=30.0)
+        cp1252_env = {**env, "PYTHONIOENCODING": "cp1252"}
+        _run_cmd([*cli_cmd, "voice", "builtins"], env=cp1252_env, timeout=30.0)
+        bi_cp1252 = _run_cmd([*cli_cmd, "voice", "builtins", "--json"], env=cp1252_env, timeout=30.0)
+        builtins_cp1252 = json.loads(bi_cp1252.stdout)
+        if len(builtins_cp1252) < 15:
+            raise AssertionError(f"CP1252 builtins JSON mismatch: got {len(builtins_cp1252)}")
 
-    bi_proc = _run_cmd([*cli_cmd, "voice", "builtins", "--json"], env=env, timeout=30.0)
-    builtins = json.loads(bi_proc.stdout)
-    if len(builtins) < 15:
-        raise AssertionError(f"Expected >= 15 bundled built-in voices, got {len(builtins)}")
-    print(f"  voice builtins -> {len(builtins)} presets verified (UTF-8 & CP1252 pipes OK)")
+        bi_proc = _run_cmd([*cli_cmd, "voice", "builtins", "--json"], env=env, timeout=30.0)
+        builtins = json.loads(bi_proc.stdout)
+        if len(builtins) < 15:
+            raise AssertionError(f"Expected >= 15 bundled built-in voices, got {len(builtins)}")
+        builtins_count = len(builtins)
+        print(f"  voice builtins -> {builtins_count} presets verified (UTF-8 & CP1252 pipes OK)")
+    else:
+        cp1252_env = {**env, "PYTHONIOENCODING": "cp1252"}
+        _run_cmd([*cli_cmd, "rvc", "list"], env=cp1252_env, timeout=30.0)
+        print("  rvc list -> verified (CP1252 pipe OK)")
+
     return {
+        "edition": info.get("edition"),
         "version": version_str,
         "ort_version": info.get("ort_version"),
         "is_portable": info.get("is_portable"),
         "data_dir": info.get("data_dir"),
         "self_check_passed": sc["passed"],
-        "builtins_count": len(builtins),
+        "builtins_count": builtins_count,
         "registration_ready": bool((models.get("registration") or {}).get("ready")),
     }
 
@@ -1059,12 +1078,147 @@ def _phase_cli_synth_and_pack(
 # ---------------------------------------------------------------------------
 
 
+def _phase_rvc_server_and_browser(
+    base_url: str,
+    work_dir: Path,
+    *,
+    expected_provider: str,
+    browser_path: Path | None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    print("[Phase 2-RVC] Verifying live Audio8-RVC HTTP API, isolation, icons, and base models...")
+    with httpx.Client(base_url=base_url, timeout=60.0) as client:
+        r_html = client.get("/")
+        assert r_html.status_code == 200 and "Audio8-RVC" in r_html.text
+        assert 'src="/icon.svg"' in r_html.text and 'href="/favicon.ico"' in r_html.text
+        assert client.get("/icon.svg").status_code == 200
+        assert client.get("/icon.png").content.startswith(b"\x89PNG\r\n\x1a\n")
+        assert client.get("/favicon.ico").content[:4] == b"\x00\x00\x01\x00"
+
+        health = client.get("/api/health").json()
+        assert health["status"] == "ok" and health["edition"] == "rvc", health
+        assert health["configured_provider"] == expected_provider, health
+        assert health["capabilities"] == {"tts": False, "asr_tts": False, "rvc": True}, health
+        assert health["models"]["rvc"]["base_ready"] is True, health
+
+        # Verify Speech endpoints are strictly absent (404) in RVC edition
+        assert client.get("/api/voices").status_code == 404
+        assert client.post("/api/tts/stream", json={"voice_id": "x", "text": "hi"}).status_code == 404
+        assert client.get("/api/rvc/voices").status_code == 200
+        print("  RVC API, brand icons, base models, and edition isolation -> OK")
+
+    api_summary = {
+        "edition": "rvc",
+        "rvc_base_ready": True,
+        "rvc_f0_backend": health["models"]["rvc"]["active_f0_backend"],
+    }
+    if browser_path is None:
+        return api_summary, None
+
+    print(f"[Phase 3-RVC] Verifying Audio8-RVC UI in headless browser ({browser_path})...")
+    cdp_port = _find_free_port()
+    profile_dir = work_dir / "browser_profile_rvc"
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    browser_log = work_dir / "browser_rvc_stderr.log"
+    args = [
+        str(browser_path),
+        "--headless=new",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--no-sandbox",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        f"--remote-debugging-port={cdp_port}",
+        f"--user-data-dir={profile_dir}",
+        "about:blank",
+    ]
+    log_fh = browser_log.open("w", encoding="utf-8", errors="replace")
+    browser_proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=log_fh)
+    cdp: CDPClient | None = None
+    try:
+        ws_debug_url = _wait_cdp_page_ws(cdp_port, timeout=25.0)
+        cdp = CDPClient(ws_debug_url)
+        cdp.send("Page.enable")
+        cdp.send("Runtime.enable")
+        cdp.send("Network.enable")
+        cdp.send("Log.enable")
+        cdp.send("Page.addScriptToEvaluateOnNewDocument", {"source": _E2E_INIT_SCRIPT})
+        cdp.send("Page.navigate", {"url": f"{base_url}/"})
+
+        deadline = time.monotonic() + 30.0
+        ui_state: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            cdp.drain_events(0.15)
+            ui_state = cdp.evaluate(
+                """(() => {
+                  const img = document.querySelector("img.brand-icon");
+                  const basePill = document.getElementById("m-rvc-base");
+                  const f0Pill = document.getElementById("m-rvc-f0");
+                  return {
+                    readyState: document.readyState,
+                    title: document.title || "",
+                    iconOk: Boolean(img && img.complete && img.naturalWidth > 0),
+                    baseOk: Boolean(basePill && basePill.classList.contains("ok")),
+                    f0Ok: Boolean(f0Pill && f0Pill.classList.contains("ok")),
+                    pageErrors: window.__e2e ? window.__e2e.pageErrors : [],
+                  };
+                })()"""
+            )
+            if (
+                ui_state
+                and ui_state["readyState"] == "complete"
+                and "Audio8-RVC" in ui_state["title"]
+                and ui_state["iconOk"]
+                and ui_state["baseOk"]
+            ):
+                break
+            time.sleep(0.25)
+        else:
+            raise AssertionError(f"Audio8-RVC browser UI did not bootstrap cleanly: {ui_state}")
+
+        if cdp.http_errors:
+            raise AssertionError(f"Browser saw HTTP >= 400 response(s): {cdp.http_errors}")
+        if cdp.exceptions or ui_state["pageErrors"]:
+            raise AssertionError(f"Browser JS exception(s): cdp={cdp.exceptions}, page={ui_state['pageErrors']}")
+        if cdp.console_errors:
+            raise AssertionError(f"Browser console.error(s): {cdp.console_errors}")
+        print(
+            f"  RVC browser UI loaded cleanly -> title={ui_state['title']!r}, "
+            f"iconOk={ui_state['iconOk']}, baseOk={ui_state['baseOk']}, f0Ok={ui_state['f0Ok']}"
+        )
+        return api_summary, {
+            "browser": str(browser_path),
+            "title": ui_state["title"],
+            "icon_ok": ui_state["iconOk"],
+            "base_ok": ui_state["baseOk"],
+            "f0_ok": ui_state["f0Ok"],
+        }
+    finally:
+        if cdp is not None:
+            cdp.close()
+        try:
+            browser_proc.terminate()
+            browser_proc.wait(timeout=8)
+        except Exception:
+            try:
+                browser_proc.kill()
+                browser_proc.wait(timeout=5)
+            except Exception:
+                pass
+        log_fh.close()
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Audio8-VC full real-model & headless browser E2E verifier")
+    parser = argparse.ArgumentParser(description="Audio8 full real-model & headless browser E2E verifier")
     parser.add_argument(
         "--cli",
         default="",
-        help="Path to a8vc executable (e.g. a8vc.exe). Defaults to `python -m a8vc.cli`.",
+        help="Path to CLI executable (e.g. a8speech.exe / a8rvc.exe / a8vc.exe). Defaults to `python -m a8vc.cli`.",
+    )
+    parser.add_argument(
+        "--edition",
+        choices=["full", "speech", "rvc"],
+        default="full",
+        help="Product edition under test (default: full).",
     )
     parser.add_argument(
         "--data-dir",
@@ -1094,7 +1248,6 @@ def main(argv: list[str] | None = None) -> int:
     cli_cmd = [str(Path(args.cli).resolve())] if args.cli else [sys.executable, "-m", "a8vc.cli"]
 
     env = dict(os.environ)
-    # Remove inherited overrides so test isolation is deterministic
     for k in (
         "A8VC_DATA_DIR",
         "A8VC_PORTABLE",
@@ -1102,9 +1255,12 @@ def main(argv: list[str] | None = None) -> int:
         "A8VC_ASR_MODEL_DIR",
         "A8VC_VAD_MODEL_PATH",
         "A8VC_PROVIDER",
+        "A8VC_EDITION",
     ):
         env.pop(k, None)
 
+    if not args.cli and args.edition != "full":
+        env["A8VC_EDITION"] = args.edition
     if not args.portable and args.data_dir:
         env["A8VC_DATA_DIR"] = str(Path(args.data_dir).resolve())
     if args.model_dir:
@@ -1137,7 +1293,7 @@ def main(argv: list[str] | None = None) -> int:
     t_start = time.perf_counter()
 
     try:
-        print(f"=== Audio8-VC Full E2E Verification ({platform.platform()}) ===")
+        print(f"=== Audio8 ({args.edition}) Full E2E Verification ({platform.platform()}) ===")
         print(f"CLI      : {' '.join(cli_cmd)}")
         print(f"Portable : {args.portable}")
         if browser_exe:
@@ -1146,6 +1302,7 @@ def main(argv: list[str] | None = None) -> int:
         cli_summary = _phase_cli_checks(
             cli_cmd,
             env,
+            edition=args.edition,
             expected_provider=args.expected_provider,
             expected_ort_version=args.expected_ort_version,
             expect_portable=args.portable,
@@ -1166,45 +1323,61 @@ def main(argv: list[str] | None = None) -> int:
         _wait_server_ready(base_url, server_proc, timeout=60.0)
         print(f"  live server ready at {base_url}")
 
-        api_summary, enroll_wav, fake_mic_wav = _phase_server_api_and_ws(
-            base_url,
-            ws_url,
-            work_dir,
-            expected_provider=args.expected_provider,
-            registration_ready=cli_summary["registration_ready"],
-        )
-
         browser_summary: dict[str, Any] | None = None
-        if not args.skip_browser and browser_exe is not None:
-            browser_summary = _phase_browser_e2e(
-                base_url,
-                fake_mic_wav,
-                work_dir,
-                browser_path=browser_exe,
-            )
-
-        # Stop server cleanly before Phase 4
-        server_proc.terminate()
-        try:
-            server_proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            server_proc.kill()
-            server_proc.wait(timeout=5)
-        server_proc = None
-
         cli_synth_summary: dict[str, Any] | None = None
-        if not args.skip_cli_synth:
-            cli_synth_summary = _phase_cli_synth_and_pack(
-                cli_cmd,
-                env,
-                enroll_wav,
+
+        if args.edition == "rvc":
+            api_summary, browser_summary = _phase_rvc_server_and_browser(
+                base_url,
                 work_dir,
+                expected_provider=args.expected_provider,
+                browser_path=None if args.skip_browser else browser_exe,
+            )
+            server_proc.terminate()
+            try:
+                server_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server_proc.kill()
+                server_proc.wait(timeout=5)
+            server_proc = None
+        else:
+            api_summary, enroll_wav, fake_mic_wav = _phase_server_api_and_ws(
+                base_url,
+                ws_url,
+                work_dir,
+                expected_provider=args.expected_provider,
                 registration_ready=cli_summary["registration_ready"],
             )
+
+            if not args.skip_browser and browser_exe is not None:
+                browser_summary = _phase_browser_e2e(
+                    base_url,
+                    fake_mic_wav,
+                    work_dir,
+                    browser_path=browser_exe,
+                )
+
+            server_proc.terminate()
+            try:
+                server_proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server_proc.kill()
+                server_proc.wait(timeout=5)
+            server_proc = None
+
+            if not args.skip_cli_synth:
+                cli_synth_summary = _phase_cli_synth_and_pack(
+                    cli_cmd,
+                    env,
+                    enroll_wav,
+                    work_dir,
+                    registration_ready=cli_summary["registration_ready"],
+                )
 
         elapsed = round(time.perf_counter() - t_start, 1)
         summary = {
             "ok": True,
+            "edition": args.edition,
             "platform": platform.platform(),
             "elapsed_sec": elapsed,
             "cli": cli_summary,
@@ -1212,7 +1385,7 @@ def main(argv: list[str] | None = None) -> int:
             "browser": browser_summary,
             "cli_synth": cli_synth_summary,
         }
-        print("\n=== Audio8-VC E2E Verification PASSED ===")
+        print(f"\n=== Audio8 ({args.edition}) E2E Verification PASSED ===")
         print(json.dumps(summary, ensure_ascii=False, indent=2))
         return 0
     except Exception as exc:

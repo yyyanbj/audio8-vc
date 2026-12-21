@@ -5,11 +5,11 @@
       <stop offset="52%" stop-color="#182246"/>
       <stop offset="100%" stop-color="#261746"/>
     </linearGradient>
-    <radialGradient id="cyanGlow" cx="26%" cy="24%" r="58%">
+    <radialGradient id="glowA" cx="26%" cy="24%" r="58%">
       <stop offset="0%" stop-color="#38e8ff" stop-opacity="0.30"/>
       <stop offset="100%" stop-color="#38e8ff" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="violetGlow" cx="76%" cy="78%" r="58%">
+    <radialGradient id="glowB" cx="76%" cy="78%" r="58%">
       <stop offset="0%" stop-color="#e056fd" stop-opacity="0.30"/>
       <stop offset="100%" stop-color="#e056fd" stop-opacity="0"/>
     </radialGradient>
@@ -36,23 +36,18 @@
     </filter>
   </defs>
 
-  <!-- Rounded Studio Tile -->
   <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#bgGrad)"/>
-  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#cyanGlow)"/>
-  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#violetGlow)"/>
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#glowA)"/>
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#glowB)"/>
   <rect x="16.5" y="16.5" width="223" height="223" rx="51.5" fill="none" stroke="url(#rimGrad)" stroke-width="3"/>
 
-  <!-- Voice-Morph Emblem: Left input waveform -> Central Audio8 "8" -> Right output waveform -->
   <g filter="url(#softShadow)">
-    <!-- Left input soundwave bars (cyan) -->
     <rect x="37" y="110" width="13" height="36" rx="6.5" fill="url(#leftWaveGrad)" opacity="0.88"/>
     <rect x="57" y="92" width="14" height="72" rx="7" fill="url(#leftWaveGrad)"/>
 
-    <!-- Right morphed soundwave bars (violet-magenta) -->
     <rect x="185" y="92" width="14" height="72" rx="7" fill="url(#rightWaveGrad)"/>
     <rect x="206" y="110" width="13" height="36" rx="6.5" fill="url(#rightWaveGrad)" opacity="0.88"/>
 
-    <!-- Sculpted Geometric "8" (dual acoustic rings) -->
     <path
       fill-rule="evenodd"
       fill="url(#eightGrad)"
@@ -73,7 +68,6 @@
          A 22 22 0 1 1 128 182
          A 22 22 0 1 1 128 138 Z"
     />
-    <!-- Luminous acoustic nexus dot inside upper & lower chambers -->
     <circle cx="128" cy="91" r="6" fill="#d8fbff" opacity="0.92"/>
     <circle cx="128" cy="160" r="7.5" fill="#ffd9ff" opacity="0.92"/>
   </g>

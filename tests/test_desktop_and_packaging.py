@@ -447,17 +447,22 @@ def test_windows_packaging_assets_and_spec_integrity(tmp_path: Path) -> None:
     w, h = struct.unpack(">II", png_bytes[16:24])
     assert (w, h) == (256, 256)
 
-    # 2. PyInstaller 6 spec parses cleanly and avoids removed PyInstaller 5 arguments
+    # 2. PyInstaller 6 spec parses cleanly and supports speech, rvc, and full editions
     spec_text = (REPO_ROOT / "packaging" / "windows" / "audio8_vc.spec").read_text(encoding="utf-8")
     ast.parse(spec_text)
     assert "cipher=" not in spec_text
     assert ".zipfiles" not in spec_text
     assert ".zipped_data" not in spec_text
-    assert 'name="Audio8-VC"' in spec_text
-    assert 'name="a8vc"' in spec_text
+    assert '"Audio8-Speech"' in spec_text and '"a8speech"' in spec_text
+    assert '"Audio8-RVC"' in spec_text and '"a8rvc"' in spec_text
+    assert '"Audio8-VC"' in spec_text and '"a8vc"' in spec_text
 
-    # 3. Inno Setup installer script includes expected metadata, clean upgrade, and .a8voice association
+    # 3. Inno Setup installer script includes distinct edition metadata, clean upgrade, and .a8voice association
     iss_text = (REPO_ROOT / "packaging" / "windows" / "installer.iss").read_text(encoding="utf-8")
+    assert "Audio8-Speech.exe" in iss_text
+    assert "a8speech.exe" in iss_text
+    assert "Audio8-RVC.exe" in iss_text
+    assert "a8rvc.exe" in iss_text
     assert "Audio8-VC.exe" in iss_text
     assert "a8vc.exe" in iss_text
     assert ".a8voice" in iss_text
@@ -465,10 +470,12 @@ def test_windows_packaging_assets_and_spec_integrity(tmp_path: Path) -> None:
     assert "IsValidWebView2Version" in iss_text
     assert "[InstallDelete]" in iss_text
 
-    # 4. Workflow uses hashtable splatting (not array splatting) and builds CPU + GPU variants
+    # 4. Workflow uses hashtable splatting (not array splatting) and builds dual editions + CPU/GPU variants
     wf_text = (REPO_ROOT / ".github" / "workflows" / "build-windows.yml").read_text(encoding="utf-8")
     assert '@("-Provider"' not in wf_text
     assert 'Provider = "${{ matrix.provider }}"' in wf_text
+    assert 'Edition  = "${{ matrix.edition }}"' in wf_text
+    assert '["speech","rvc"]' in wf_text
     assert '["cpu","dml","cuda"]' in wf_text
 
     # 5. LocalLiveSessionManager rejects voice switch when not running

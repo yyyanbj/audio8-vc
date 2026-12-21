@@ -10,7 +10,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
-from a8vc.voices.format import validate_voice_id
+from a8vc.ids import validate_voice_id
 
 _SAFE_STEM_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 

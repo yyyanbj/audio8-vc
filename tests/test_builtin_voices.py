@@ -44,7 +44,8 @@ def test_bundled_builtin_voice_packs_integrity() -> None:
     assert (builtins_dir / "ATTRIBUTION.md").is_file()
 
     catalog = load_builtin_catalog(builtins_dir)
-    assert len(catalog) == 15
+    assert len(catalog) == 16
+    assert any(item["voice_id"] == "doubao_vivi" for item in catalog)
 
     catalog_ids = [item["voice_id"] for item in catalog]
     assert len(set(catalog_ids)) == len(catalog_ids)
@@ -94,9 +95,9 @@ def test_install_and_auto_seed_behavior(tmp_path: Path) -> None:
     # 1. Brand-new empty library auto-seeds once and writes marker
     lib = VoiceLibrary(tmp_path / "voices_fresh")
     seeded = ensure_builtins_seeded(lib)
-    assert len(seeded) == 15
+    assert len(seeded) == 16
     assert (lib.root / BUILTIN_SEED_MARKER).is_file()
-    assert len(lib.list_voices()) == 15
+    assert len(lib.list_voices()) == 16
 
     # 2. Deleting a voice does NOT cause it to be re-seeded on subsequent launch
     assert lib.delete("edge0_default") is True
@@ -153,12 +154,12 @@ def test_server_builtin_voices_seeding_and_endpoints(tmp_path: Path) -> None:
     installed_resp = client.get("/api/voices")
     assert installed_resp.status_code == 200
     installed = installed_resp.json()["voices"]
-    assert len(installed) == 15
+    assert len(installed) == 16
 
     builtins_resp = client.get("/api/voices/builtins")
     assert builtins_resp.status_code == 200
     builtins = builtins_resp.json()["builtins"]
-    assert len(builtins) == 15
+    assert len(builtins) == 16
     assert all(b["installed"] is True for b in builtins)
 
     # Delete one voice and verify catalog reflects installed=False, then reinstall via API
@@ -197,7 +198,7 @@ def test_cli_builtin_voice_commands(tmp_path: Path, capsys: object) -> None:
     assert main(["--config", str(cfg_path), "voice", "builtins", "--json"]) == 0
     raw = capsys.readouterr().out  # type: ignore[attr-defined]
     items = json.loads(raw)
-    assert len(items) == 15
+    assert len(items) == 16
     assert all(item["installed"] is False for item in items)
 
     # 2. Install two selected built-in voices
@@ -224,12 +225,13 @@ def test_cli_builtin_voice_commands(tmp_path: Path, capsys: object) -> None:
     # 3. Install remaining built-in voices
     assert main(["--config", str(cfg_path), "voice", "install-builtins"]) == 0
     capsys.readouterr()  # type: ignore[attr-defined]
-    assert len(list(voices_dir.glob(f"*{A8VOICE_EXT}"))) == 15
+    assert len(list(voices_dir.glob(f"*{A8VOICE_EXT}"))) == 16
 
     # 4. Human-readable builtins table prints cleanly
     assert main(["--config", str(cfg_path), "voice", "builtins"]) == 0
     table = capsys.readouterr().out  # type: ignore[attr-defined]
     assert "voxcpm_tsundere" in table
+    assert "doubao_vivi" in table
     assert "kokoro_heart_en" in table
 
 
@@ -251,7 +253,7 @@ def test_cli_builtins_safe_under_windows_cp1252_stdio(tmp_path: Path) -> None:
     )
     assert res_json.returncode == 0, res_json.stderr.decode("cp1252", errors="replace")
     parsed = json.loads(res_json.stdout.decode("ascii"))
-    assert len(parsed) == 15
+    assert len(parsed) == 16
     assert parsed[0]["name"] == "傲娇少女 · 冰淇淋"
 
     res_table = subprocess.run(

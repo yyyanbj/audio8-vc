@@ -1,4 +1,4 @@
-name: Build Windows Installer
+name: Build Windows Installers (Audio8-Speech & Audio8-RVC)
 
 on:
   push:
@@ -6,6 +6,15 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      edition:
+        description: "Product edition(s) to build"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - speech
+          - rvc
       provider:
         description: "ONNX Runtime execution provider(s) to build"
         required: true
@@ -17,7 +26,7 @@ on:
           - dml
           - cuda
       bundle_models:
-        description: "Bundle Audio8-0.1B + SenseVoice ASR + Silero VAD into offline installer (~500 MB)"
+        description: "Bundle edition-specific models into offline installers"
         required: false
         default: false
         type: boolean
@@ -30,13 +39,20 @@ jobs:
     name: Resolve Build Matrix
     runs-on: ubuntu-latest
     outputs:
+      editions: ${{ steps.matrix.outputs.editions }}
       providers: ${{ steps.matrix.outputs.providers }}
       has_cpu: ${{ steps.matrix.outputs.has_cpu }}
     steps:
-      - name: Determine provider matrix
+      - name: Determine edition & provider matrix
         id: matrix
         shell: bash
         run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.edition }}" != "all" ]]; then
+            echo 'editions=["${{ inputs.edition }}"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'editions=["speech","rvc"]' >> "$GITHUB_OUTPUT"
+          fi
+
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.provider }}" != "all" ]]; then
             echo 'providers=["${{ inputs.provider }}"]' >> "$GITHUB_OUTPUT"
             if [[ "${{ inputs.provider }}" == "cpu" ]]; then
@@ -71,20 +87,24 @@ jobs:
       - name: Run Audio8-VC project lint suite
         run: uv run a8vc lint
 
-      - name: Run Audio8-VC runtime self-check
-        run: uv run a8vc self-check
+      - name: Run runtime self-checks (full, speech, rvc)
+        run: |
+          uv run a8vc self-check
+          uv run a8speech self-check
+          uv run a8rvc self-check
 
       - name: Run pytest suite
         run: uv run pytest -v
 
   build-windows:
-    name: Windows x64 (${{ matrix.provider }})
+    name: Windows x64 (${{ matrix.edition }} / ${{ matrix.provider }})
     needs: [prepare, lint-and-test]
     runs-on: windows-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        edition: ${{ fromJson(needs.prepare.outputs.editions) }}
         provider: ${{ fromJson(needs.prepare.outputs.providers) }}
 
     steps:
@@ -110,10 +130,11 @@ jobs:
           uv run a8vc self-check
           uv run pytest -v
 
-      - name: Build Audio8-VC Windows installer & portable ZIP (${{ matrix.provider }})
+      - name: Build Windows installer & portable ZIP (${{ matrix.edition }} / ${{ matrix.provider }})
         shell: pwsh
         run: |
           $params = @{
+            Edition  = "${{ matrix.edition }}"
             Provider = "${{ matrix.provider }}"
           }
           if ("${{ inputs.bundle_models }}" -eq "true") {
@@ -121,15 +142,18 @@ jobs:
           }
           & .\packaging\windows\build_windows.ps1 @params
 
-      - name: Smoke-test generated Windows setup installer (${{ matrix.provider }})
+      - name: Smoke-test generated Windows setup installer (${{ matrix.edition }} / ${{ matrix.provider }})
         shell: pwsh
         run: |
+          $edition = "${{ matrix.edition }}"
           $provider = "${{ matrix.provider }}"
-          $setup = Get-ChildItem -Path "dist\release" -Filter "*-setup.exe" | Select-Object -First 1
+          $appName = if ($edition -eq "rvc") { "Audio8-RVC" } else { "Audio8-Speech" }
+          $cliName = if ($edition -eq "rvc") { "a8rvc" } else { "a8speech" }
+          $setup = Get-ChildItem -Path "dist\release" -Filter "${appName}-*-setup.exe" | Select-Object -First 1
           if (-not $setup) {
-            throw "Expected Inno Setup installer (*-setup.exe) not found in dist\release"
+            throw "Expected Inno Setup installer (${appName}-*-setup.exe) not found in dist\release"
           }
-          $testDir = Join-Path $env:RUNNER_TEMP "Audio8-VC-InstallTest-$provider"
+          $testDir = Join-Path $env:RUNNER_TEMP "${appName}-InstallTest-$provider"
           Write-Host "Silently installing $($setup.Name) into $testDir ..."
           $proc = Start-Process -FilePath $setup.FullName -ArgumentList @(
             "/VERYSILENT",
@@ -141,24 +165,27 @@ jobs:
           if ($proc.ExitCode -ne 0) {
             throw "Silent installer exited with code $($proc.ExitCode)"
           }
-          if (-not (Test-Path (Join-Path $testDir "Audio8-VC.exe"))) {
-            throw "Installed Audio8-VC.exe missing under $testDir"
+          if (-not (Test-Path (Join-Path $testDir "$appName.exe"))) {
+            throw "Installed $appName.exe missing under $testDir"
           }
-          $cli = Join-Path $testDir "a8vc.exe"
+          $cli = Join-Path $testDir "$cliName.exe"
           & $cli --version
           if ($LASTEXITCODE -ne 0) {
-            throw "Installed a8vc.exe --version failed with code $LASTEXITCODE"
+            throw "Installed $cliName.exe --version failed with code $LASTEXITCODE"
           }
           $infoRaw = & $cli info --json
           if ($LASTEXITCODE -ne 0) {
-            throw "Installed a8vc.exe info --json failed with code $LASTEXITCODE"
+            throw "Installed $cliName.exe info --json failed with code $LASTEXITCODE"
           }
           Write-Host $infoRaw
           $info = ($infoRaw -join "`n") | ConvertFrom-Json
+          if ($info.edition -ne $edition) {
+            throw "Installed edition mismatch: expected '$edition', got '$($info.edition)'"
+          }
           if ($info.configured_provider -ne $provider) {
             throw "Installed configured_provider mismatch: expected '$provider', got '$($info.configured_provider)'"
           }
-          if ($info.asr_provider -ne "cpu") {
+          if ($edition -ne "rvc" -and $info.asr_provider -ne "cpu") {
             throw "Installed asr_provider mismatch: expected 'cpu', got '$($info.asr_provider)'"
           }
           if ($provider -eq "dml" -and ($info.available_providers -notcontains "DmlExecutionProvider")) {
@@ -169,10 +196,10 @@ jobs:
           }
           & $cli self-check
           if ($LASTEXITCODE -ne 0) {
-            throw "Installed a8vc.exe self-check failed with code $LASTEXITCODE"
+            throw "Installed $cliName.exe self-check failed with code $LASTEXITCODE"
           }
-          $gui = Join-Path $testDir "Audio8-VC.exe"
-          $guiReport = Join-Path $env:RUNNER_TEMP "installed-gui-smoke-$provider.json"
+          $gui = Join-Path $testDir "$appName.exe"
+          $guiReport = Join-Path $env:RUNNER_TEMP "installed-gui-smoke-${edition}-${provider}.json"
           if (Test-Path $guiReport) { Remove-Item -Force $guiReport }
           $env:A8VC_NO_DIALOG = "1"
           $guiProc = Start-Process -FilePath $gui -ArgumentList @(
@@ -183,38 +210,37 @@ jobs:
           $null = $guiProc.Handle
           if (-not $guiProc.WaitForExit(90000)) {
             Stop-Process -Id $guiProc.Id -Force -ErrorAction SilentlyContinue
-            throw "Installed Audio8-VC.exe --smoke-test timed out after 90s"
+            throw "Installed $appName.exe --smoke-test timed out after 90s"
           }
           $guiProc.WaitForExit()
           if (-not (Test-Path $guiReport)) {
-            throw "Installed Audio8-VC.exe --smoke-test exited ($($guiProc.ExitCode)) without writing $guiReport"
+            throw "Installed $appName.exe --smoke-test exited ($($guiProc.ExitCode)) without writing $guiReport"
           }
           $guiRepRaw = Get-Content -Raw $guiReport
-          Write-Host "Installed Audio8-VC.exe smoke report ($provider): $guiRepRaw"
+          Write-Host "Installed $appName.exe smoke report ($provider): $guiRepRaw"
           $guiRep = $guiRepRaw | ConvertFrom-Json
           if ($guiProc.ExitCode -ne 0 -or -not $guiRep.ok -or -not $guiRep.shown -or -not $guiRep.loaded) {
-            throw "Installed Audio8-VC.exe GUI smoke test failed for $provider (exit=$($guiProc.ExitCode), error=$($guiRep.error))"
+            throw "Installed $appName.exe GUI smoke test failed for $provider (exit=$($guiProc.ExitCode), error=$($guiRep.error))"
           }
-          & $cli voice list
-          if ($LASTEXITCODE -ne 0) {
-            throw "Installed a8vc.exe voice list failed with code $LASTEXITCODE"
+          if ($edition -ne "rvc") {
+            & $cli voice list
+            if ($LASTEXITCODE -ne 0) { throw "Installed $cliName.exe voice list failed" }
+            & $cli voice builtins
+            if ($LASTEXITCODE -ne 0) { throw "Installed $cliName.exe voice builtins failed" }
+            $builtinsRaw = & $cli voice builtins --json
+            if ($LASTEXITCODE -ne 0) { throw "Installed $cliName.exe voice builtins --json failed" }
+            $builtins = @(($builtinsRaw -join "`n") | ConvertFrom-Json)
+            if ($builtins.Count -lt 16) {
+              throw "Expected at least 16 bundled built-in voices in Audio8-Speech, got $($builtins.Count)"
+            }
+            Write-Host "Verified $($builtins.Count) bundled built-in voices in Audio8-Speech."
+          } else {
+            & $cli rvc list
+            if ($LASTEXITCODE -ne 0) { throw "Installed $cliName.exe rvc list failed" }
           }
-          & $cli voice builtins
-          if ($LASTEXITCODE -ne 0) {
-            throw "Installed a8vc.exe voice builtins failed with code $LASTEXITCODE"
-          }
-          $builtinsRaw = & $cli voice builtins --json
-          if ($LASTEXITCODE -ne 0) {
-            throw "Installed a8vc.exe voice builtins --json failed with code $LASTEXITCODE"
-          }
-          $builtins = @(($builtinsRaw -join "`n") | ConvertFrom-Json)
-          if ($builtins.Count -lt 15) {
-            throw "Expected at least 15 bundled built-in voices in installed build, got $($builtins.Count)"
-          }
-          Write-Host "Verified $($builtins.Count) bundled built-in voices in installed build."
           & $cli devices
           if ($LASTEXITCODE -ne 0) {
-            Write-Warning "a8vc.exe devices returned $LASTEXITCODE (expected on headless runner without audio endpoints)"
+            Write-Warning "$cliName.exe devices returned $LASTEXITCODE (expected on headless runner)"
             $global:LASTEXITCODE = 0
           }
           $uninstaller = Join-Path $testDir "unins000.exe"
@@ -222,29 +248,30 @@ jobs:
             Start-Process -FilePath $uninstaller -ArgumentList @("/VERYSILENT", "/NORESTART") -Wait
           }
 
-      - name: Upload Windows release artifacts (${{ matrix.provider }})
+      - name: Upload Windows release artifacts (${{ matrix.edition }} / ${{ matrix.provider }})
         uses: actions/upload-artifact@v4
         with:
-          name: Audio8-VC-windows-x64-${{ matrix.provider }}
+          name: Audio8-windows-x64-${{ matrix.edition }}-${{ matrix.provider }}
           path: |
             dist/release/*-setup.exe
             dist/release/*-portable.zip
           if-no-files-found: error
 
   verify-windows-cpu-matrix:
-    name: Verify Windows CPU Matrix (${{ matrix.label }})
+    name: Verify Windows CPU Matrix (${{ matrix.edition }} / ${{ matrix.target.label }})
     needs: [prepare, build-windows]
     if: needs.prepare.outputs.has_cpu == 'true'
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        include:
+        edition: ${{ fromJson(needs.prepare.outputs.editions) }}
+        target:
           - os: windows-2022
             label: Win10 baseline (Server 2022)
           - os: windows-2025
             label: Win11 24H2 baseline (Server 2025)
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -259,24 +286,33 @@ jobs:
         shell: pwsh
         run: uv sync --extra download --extra dev
 
-      - name: Download built Windows CPU artifacts
+      - name: Download built Windows CPU artifacts (${{ matrix.edition }})
         uses: actions/download-artifact@v4
         with:
-          name: Audio8-VC-windows-x64-cpu
+          name: Audio8-windows-x64-${{ matrix.edition }}-cpu
           path: artifacts_cpu
 
-      - name: Cache Audio8-0.1B + SenseVoice ASR + Silero VAD models
+      - name: Cache Speech models (Audio8-0.1B + SenseVoice ASR + Silero VAD)
+        if: matrix.edition == 'speech'
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/a8vc-models-cache
+          path: ${{ runner.temp }}/a8vc-models-cache-speech
           key: a8vc-models-v1-audio8-sensevoice-silero
 
-      - name: Run full installer + portable + real-model + headless browser E2E
+      - name: Cache RVC base models (ContentVec-768 q8 + FCPE)
+        if: matrix.edition == 'rvc'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/a8vc-models-cache-rvc
+          key: a8vc-models-v1-rvc-base
+
+      - name: Run full installer + portable + real-model + headless browser E2E (${{ matrix.edition }})
         shell: pwsh
         run: |
           $verifyParams = @{
             ArtifactDir    = (Join-Path $PWD "artifacts_cpu")
-            ModelsCacheDir = (Join-Path $env:RUNNER_TEMP "a8vc-models-cache")
+            ModelsCacheDir = (Join-Path $env:RUNNER_TEMP "a8vc-models-cache-${{ matrix.edition }}")
+            Edition        = "${{ matrix.edition }}"
             Provider       = "cpu"
             OrtVersion     = "1.24.4"
             LogDir         = (Join-Path $PWD "e2e_logs")
@@ -287,13 +323,13 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: e2e-failure-logs-${{ matrix.os }}
+          name: e2e-failure-logs-${{ matrix.edition }}-${{ matrix.target.os }}
           path: e2e_logs
           if-no-files-found: ignore
           retention-days: 5
 
   release:
-    name: Publish GitHub Release (CPU + DirectML GPU + CUDA GPU)
+    name: Publish GitHub Release (Audio8-Speech + Audio8-RVC)
     needs: [build-windows, verify-windows-cpu-matrix]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -301,7 +337,7 @@ jobs:
       - name: Download all Windows build artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: Audio8-VC-windows-x64-*
+          pattern: Audio8-windows-x64-*
           path: release_staging
           merge-multiple: true
 
@@ -310,29 +346,32 @@ jobs:
         run: |
           cd release_staging
           ls -lh
-          sha256sum Audio8-VC-*.exe Audio8-VC-*.zip > SHA256SUMS.txt
+          sha256sum Audio8-*.exe Audio8-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            release_staging/Audio8-VC-*.exe
-            release_staging/Audio8-VC-*.zip
+            release_staging/Audio8-*.exe
+            release_staging/Audio8-*.zip
             release_staging/SHA256SUMS.txt
           generate_release_notes: true
           body: |
-            ### 内置 15 款开源音色预设（开箱即用）
+            ### 双版本独立发布说明（可同时并存安装）
 
-            安装包已内置 **15 款精选开源 `.a8voice` 音色**（涵盖二次元、游戏角色、中文精选、英文精选，总计仅 ~47 KB），首次启动自动初始化，也可在界面「内置开源音色库」页签按分类筛选或一键恢复。
+            #### 1. `Audio8-Speech` — AI 语音输出版（支持 TTS + 先 ASR 后 TTS）
+            - **适用场景**：文字直出 AI 语音（直接播报到扬声器 / VB-Cable 虚拟麦克风、浏览器试听、一键导出 WAV）+ 说话转 AI 语音（麦克风 → SenseVoice ASR → Audio8-0.1B TTS）。
+            - **内置音色**：已内置 **16 款精选 `.a8voice` 音色**（新增 **豆包 · Vivi 2.0 `doubao_vivi`**，及二次元 / 游戏角色 / 中文 / 英文精选），支持 3~15 秒音频零样本克隆。
+            - **安装包**：`Audio8-Speech-<version>-win64-{cpu,dml,cuda}-{setup.exe,portable.zip}`
 
-            ### Windows 安装包版本选择指南
+            #### 2. `Audio8-RVC` — 实时语音变声版（纯 ONNX RVC v2 超低延迟变声）
+            - **适用场景**：100~300ms 超低延迟流式实时变声（保留原声语气、节奏、情感，支持半音变调、FCPE/RMVPE/DSP 音高、SOLA 相位拼接、静音门限、离线音频文件变声试听与 `.onnx` 音色管理）。
+            - **配套豆包 Vivi 2.0 音色包**：本 Release 同步提供纯 ONNX RVC v2 音色模型 **`doubao_vivi.onnx`**（40 kHz，105.5 MB）+ **`doubao_vivi.json`**，下载放入 `voices/rvc/` 或在 WebUI 中一键导入即可使用（男变女推荐 `+12` 半音，女变女 `0` 半音）。
+            - **极简依赖**：完全移除 `sherpa-onnx`、`tokenizers` 与 Audio8 模型，零 PyTorch，体积更轻。
+            - **安装包**：`Audio8-RVC-<version>-win64-{cpu,dml,cuda}-{setup.exe,portable.zip}`
 
-            - **DirectML GPU 通用版 (`*-win64-dml-setup.exe` / `-portable.zip`) — 推荐大多数 Windows 显卡用户**
-              - 支持 **NVIDIA / AMD / Intel** DirectX 12 显卡加速，**无需手动安装 CUDA 或 cuDNN**，安装即用。
-            - **NVIDIA CUDA GPU 加速版 (`*-win64-cuda-setup.exe` / `-portable.zip`) — NVIDIA RTX 进阶用户**
-              - 基于 `onnxruntime-gpu`（CUDA 12 + cuDNN 9），自动探测系统 `CUDA_PATH`、`C:\Program Files\NVIDIA\CUDNN\v9.*` 及程序目录 `cuda_libs`；若未检测到 CUDA 12 / cuDNN 9 运行库将自动安全回退 CPU。
-            - **CPU 轻量通用版 (`*-win64-cpu-setup.exe` / `-portable.zip`)**
-              - 体积最小、零显卡驱动要求，纯 CPU 运行仅约 0.6 GiB RAM。
-
-            > 首次启动后可在桌面界面点击「**一键下载所需模型**」（内置国内 `hf-mirror.com` 加速镜像选项）。
+            ### 硬件加速版本选择指南
+            - **DirectML GPU 通用版 (`-dml-`)**：推荐大多数 Windows 显卡用户，支持 NVIDIA / AMD / Intel 显卡，免装 CUDA。
+            - **NVIDIA CUDA GPU 版 (`-cuda-`)**：面向已安装 CUDA 12 / cuDNN 9 的 NVIDIA RTX 进阶用户。
+            - **CPU 轻量通用版 (`-cpu-`)**：零显卡要求，兼容所有 Windows 10/11 64 位电脑。

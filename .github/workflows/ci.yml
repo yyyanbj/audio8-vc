@@ -31,11 +31,14 @@ jobs:
       - name: Run ruff lint
         run: uv run ruff check .
 
-      - name: Run Audio8-VC project lint suite
+      - name: Run project lint suite
         run: uv run a8vc lint
 
-      - name: Run Audio8-VC runtime self-check
-        run: uv run a8vc self-check
+      - name: Run runtime self-checks (full, speech, rvc)
+        run: |
+          uv run a8vc self-check
+          uv run a8speech self-check
+          uv run a8rvc self-check
 
       - name: Run pytest suite
         run: uv run pytest -v
@@ -63,20 +66,26 @@ jobs:
           enable-cache: true
           python-version: "3.12"
 
-      - name: Run ruff, project lint, self-check & pytest
+      - name: Run ruff, project lint, edition self-checks & pytest
         shell: pwsh
         run: |
           uv sync --extra windows --extra dev
           uv run ruff check .
           uv run a8vc lint
           uv run a8vc self-check
+          uv run a8speech self-check
+          uv run a8rvc self-check
           uv run pytest -v
 
   build-windows-cpu:
-    name: Build Windows x64 CPU Package
+    name: Build Windows x64 CPU (${{ matrix.edition }})
     needs: lint-and-test
     runs-on: windows-2022
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [speech, rvc]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -91,18 +100,19 @@ jobs:
         shell: pwsh
         run: choco install innosetup --no-progress -y
 
-      - name: Build Windows CPU installer & portable ZIP
+      - name: Build Windows CPU installer & portable ZIP (${{ matrix.edition }})
         shell: pwsh
         run: |
           $params = @{
+            Edition  = "${{ matrix.edition }}"
             Provider = "cpu"
           }
           & .\packaging\windows\build_windows.ps1 @params
 
-      - name: Upload Windows CPU package for matrix E2E
+      - name: Upload Windows CPU package (${{ matrix.edition }})
         uses: actions/upload-artifact@v4
         with:
-          name: Audio8-VC-ci-windows-x64-cpu
+          name: Audio8-ci-windows-x64-${{ matrix.edition }}-cpu
           path: |
             dist/release/*-win64-cpu-setup.exe
             dist/release/*-win64-cpu-portable.zip
@@ -110,18 +120,19 @@ jobs:
           if-no-files-found: error
 
   verify-windows-cpu-matrix:
-    name: Windows CPU E2E Matrix (${{ matrix.label }})
+    name: Windows CPU E2E (${{ matrix.edition }} / ${{ matrix.target.label }})
     needs: [windows-unit-matrix, build-windows-cpu]
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        include:
+        edition: [speech, rvc]
+        target:
           - os: windows-2022
             label: Win10 baseline (Server 2022)
           - os: windows-2025
             label: Win11 24H2 baseline (Server 2025)
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.target.os }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -136,24 +147,33 @@ jobs:
         shell: pwsh
         run: uv sync --extra download --extra dev
 
-      - name: Download built Windows CPU artifacts
+      - name: Download built Windows CPU artifacts (${{ matrix.edition }})
         uses: actions/download-artifact@v4
         with:
-          name: Audio8-VC-ci-windows-x64-cpu
+          name: Audio8-ci-windows-x64-${{ matrix.edition }}-cpu
           path: artifacts_cpu
 
-      - name: Cache Audio8-0.1B + SenseVoice ASR + Silero VAD models
+      - name: Cache Speech models (Audio8-0.1B + SenseVoice ASR + Silero VAD)
+        if: matrix.edition == 'speech'
         uses: actions/cache@v4
         with:
-          path: ${{ runner.temp }}/a8vc-models-cache
+          path: ${{ runner.temp }}/a8vc-models-cache-speech
           key: a8vc-models-v1-audio8-sensevoice-silero
 
-      - name: Run full installer + portable + real-model + headless browser E2E
+      - name: Cache RVC base models (ContentVec-768 q8 + FCPE)
+        if: matrix.edition == 'rvc'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/a8vc-models-cache-rvc
+          key: a8vc-models-v1-rvc-base
+
+      - name: Run full installer + portable + real-model + headless browser E2E (${{ matrix.edition }})
         shell: pwsh
         run: |
           $verifyParams = @{
             ArtifactDir    = (Join-Path $PWD "artifacts_cpu")
-            ModelsCacheDir = (Join-Path $env:RUNNER_TEMP "a8vc-models-cache")
+            ModelsCacheDir = (Join-Path $env:RUNNER_TEMP "a8vc-models-cache-${{ matrix.edition }}")
+            Edition        = "${{ matrix.edition }}"
             Provider       = "cpu"
             OrtVersion     = "1.24.4"
             LogDir         = (Join-Path $PWD "e2e_logs")
@@ -164,7 +184,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: ci-e2e-failure-logs-${{ matrix.os }}
+          name: ci-e2e-failure-logs-${{ matrix.edition }}-${{ matrix.target.os }}
           path: e2e_logs
           if-no-files-found: ignore
           retention-days: 5

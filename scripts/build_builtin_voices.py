@@ -245,6 +245,34 @@ CURATED_SPECS: tuple[BuiltinVoiceSpec, ...] = (
     ),
     # --- Chinese Curated / 中文多风格音色 ---
     BuiltinVoiceSpec(
+        voice_id="doubao_vivi",
+        name="豆包 · Vivi 2.0",
+        category="zh",
+        category_label="中文精选",
+        language="zh",
+        description="豆包语音合成 2.0 标志性女声 Vivi（zh_female_vv_uranus_bigtts），元气自然、亲和流畅，中英双语对话表现出色。",
+        reference_text=(
+            "今天的阳光真好啊，感觉整个人都充满了活力呢！"
+            "真想去外面跑一跑，去探索那些有趣的地方。"
+        ),
+        tags=("builtin", "zh", "doubao", "vivi", "female", "popular"),
+        source_project="ByteDance Volcengine / Doubao Seed-TTS 2.0",
+        source_rank_note="豆包语音 2.0 标志性默认女声 (Vivi 2.0)",
+        source_url="https://www.volcengine.com/product/tts",
+        license="Volcengine-Demo-Reference",
+        attribution=(
+            "ByteDance Volcengine Doubao TTS 2.0 official demo sample "
+            "(zh_female_vv_uranus_bigtts.wav, for local non-commercial research & evaluation)"
+        ),
+        audio_url=(
+            "https://lf3-static.bytednsdoc.com/obj/eden-cn/lm_hz_ihsph/"
+            "ljhwZthlaukjlkulzlp/portal/bigtts/zh_female_vv_uranus_bigtts.wav"
+        ),
+        cache_filename="doubao_vivi_uranus.wav",
+        trim_start_sec=0.15,
+        trim_end_sec=8.13,
+    ),
+    BuiltinVoiceSpec(
         voice_id="cosyvoice_sweet",
         name="甜美少女 · CosyVoice",
         category="zh",

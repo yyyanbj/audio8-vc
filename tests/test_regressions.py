@@ -885,6 +885,15 @@ def test_global_thread_pool_sizing_and_session_options(monkeypatch: Any) -> None
     assert created_opts[-1].use_per_session_threads is False
     assert created_opts[-1].intra_op_num_threads == 0
 
+    # Even if a later caller explicitly passes use_global_pool=False after the process-global
+    # pool is active (e.g. RVC F0 estimator initialized after Audio8 in full mode), real ORT
+    # still requires use_per_session_threads=False.
+    providers.create_onnx_session(
+        "fcpe.onnx", provider="cpu", use_global_pool=False, ort_module=fake_real_ort
+    )
+    assert created_opts[-1].use_per_session_threads is False
+    assert created_opts[-1].intra_op_num_threads == 0
+
     # Already-created global pool error is handled idempotently
     def _already_created(_intra: int, _inter: int) -> None:
         raise RuntimeError("Global thread pools have already been created, cannot replace them")

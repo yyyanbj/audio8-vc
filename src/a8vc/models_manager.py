@@ -14,8 +14,6 @@ from pathlib import Path
 from typing import Any
 
 from a8vc.config import AppConfig
-from a8vc.runtime.manifest import load_runtime_manifest
-from a8vc.voices.enroll import VoiceEnroller
 
 AUDIO8_ONNX_REPO = "Edge0/audio8-TTS-0.1B-ONNX-INT8"
 AUDIO8_PT_REPO = "Edge0/Audio8-TTS-Preview-0.1b"
@@ -65,7 +63,7 @@ def download_file(
     """Atomically download a file via a `.part` temporary file with optional progress callback."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": "Audio8-VC/0.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "Audio8-VC/0.3"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp, tmp.open("wb") as out:
             content_len = resp.headers.get("Content-Length")
@@ -182,87 +180,105 @@ def download_rvc_base_models(
 
 
 def inspect_models(cfg: AppConfig) -> dict[str, Any]:
-    """Inspect local availability of Audio8 ONNX, registration encoder, ASR, and Silero VAD."""
-    model_dir = Path(cfg.paths.model_dir)
-    asr_dir = Path(cfg.paths.asr_model_dir)
-    vad_path = Path(cfg.paths.vad_model_path)
+    """Inspect local availability of models enabled for the active edition."""
+    spec = cfg.edition_spec
+    result: dict[str, Any] = {
+        "edition": spec.id,
+        "ready_for_tts": False,
+        "ready_for_enroll": False,
+        "ready_for_vc": False,
+        "ready_for_rvc": False,
+        "ready_for_rvc_base": False,
+    }
 
-    audio8_ready = False
-    audio8_missing: list[str] = []
-    manifest_path = model_dir / "runtime_manifest.json"
-    if manifest_path.is_file():
-        try:
-            manifest = load_runtime_manifest(
-                model_dir,
-                precision=cfg.runtime.precision,
-                codec_precision=cfg.runtime.codec_precision,
-            )
-            required = [
-                ("slow_model", manifest.slow_model_path),
-                ("fast_model", manifest.fast_model_path),
-                ("codec_decoder", manifest.codec_decoder_path),
-                ("tokenizer", manifest.tokenizer_path),
-            ]
-            for label, path in required:
-                if not path.is_file():
-                    audio8_missing.append(f"{label}: {path.name}")
-            audio8_ready = len(audio8_missing) == 0
-        except Exception as exc:
-            audio8_missing.append(str(exc))
-    else:
-        audio8_missing.append("runtime_manifest.json")
+    if spec.enable_speech:
+        from a8vc.runtime.manifest import load_runtime_manifest
+        from a8vc.voices.enroll import VoiceEnroller
 
-    enroller_status = VoiceEnroller(model_dir).status()
-    registration_ready = bool(enroller_status["available"])
+        model_dir = Path(cfg.paths.model_dir)
+        asr_dir = Path(cfg.paths.asr_model_dir)
+        vad_path = Path(cfg.paths.vad_model_path)
 
-    asr_ready = False
-    if cfg.asr.backend == "mock":
-        asr_ready = True
-    elif asr_dir.is_dir():
-        has_tokens = any(asr_dir.rglob("tokens.txt"))
-        has_onnx = any(asr_dir.rglob("*.onnx"))
-        asr_ready = has_tokens and has_onnx
+        audio8_ready = False
+        audio8_missing: list[str] = []
+        manifest_path = model_dir / "runtime_manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = load_runtime_manifest(
+                    model_dir,
+                    precision=cfg.runtime.precision,
+                    codec_precision=cfg.runtime.codec_precision,
+                )
+                required = [
+                    ("slow_model", manifest.slow_model_path),
+                    ("fast_model", manifest.fast_model_path),
+                    ("codec_decoder", manifest.codec_decoder_path),
+                    ("tokenizer", manifest.tokenizer_path),
+                ]
+                for label, path in required:
+                    if not path.is_file():
+                        audio8_missing.append(f"{label}: {path.name}")
+                audio8_ready = len(audio8_missing) == 0
+            except Exception as exc:
+                audio8_missing.append(str(exc))
+        else:
+            audio8_missing.append("runtime_manifest.json")
 
-    silero_ready = vad_path.is_file()
+        enroller_status = VoiceEnroller(model_dir).status()
+        registration_ready = bool(enroller_status["available"])
 
-    rvc_dir = Path(cfg.paths.rvc_model_dir)
-    rvc_voices_dir = Path(cfg.paths.rvc_voices_dir)
-    from a8vc.rvc.contentvec import resolve_contentvec_path
-    from a8vc.rvc.f0 import resolve_f0_model_path
+        asr_ready = False
+        if cfg.asr.backend == "mock":
+            asr_ready = True
+        elif asr_dir.is_dir():
+            has_tokens = any(asr_dir.rglob("tokens.txt"))
+            has_onnx = any(asr_dir.rglob("*.onnx"))
+            asr_ready = has_tokens and has_onnx
 
-    cv_path = resolve_contentvec_path(rvc_dir, prefer_int8=True)
-    fcpe_ready = (rvc_dir / "fcpe.onnx").is_file()
-    rmvpe_ready = (rvc_dir / "rmvpe_q8.onnx").is_file() or (rvc_dir / "rmvpe.onnx").is_file()
-    resolved_f0, _ = resolve_f0_model_path(rvc_dir, cfg.rvc.f0_method, prefer_int8=True)
-    rvc_voice_count = (
-        len([p for p in rvc_voices_dir.glob("*.onnx") if not p.name.startswith(".")])
-        if rvc_voices_dir.is_dir()
-        else 0
-    )
-    rvc_base_ready = cv_path is not None
+        silero_ready = vad_path.is_file()
 
-    return {
-        "audio8_onnx": {
+        result["audio8_onnx"] = {
             "ready": audio8_ready,
             "path": str(model_dir),
             "missing": audio8_missing,
-        },
-        "registration": {
+        }
+        result["registration"] = {
             "ready": registration_ready,
             "path": enroller_status["encoder_path"],
-        },
-        "asr": {
+        }
+        result["asr"] = {
             "ready": asr_ready,
             "backend": cfg.asr.backend,
             "model_type": cfg.asr.model_type,
             "path": str(asr_dir),
-        },
-        "silero_vad": {
+        }
+        result["silero_vad"] = {
             "ready": silero_ready,
             "path": str(vad_path),
             "optional": True,
-        },
-        "rvc": {
+        }
+        result["ready_for_tts"] = audio8_ready
+        result["ready_for_enroll"] = registration_ready
+        result["ready_for_vc"] = audio8_ready and asr_ready
+
+    if spec.enable_rvc:
+        from a8vc.rvc.contentvec import resolve_contentvec_path
+        from a8vc.rvc.f0 import resolve_f0_model_path
+
+        rvc_dir = Path(cfg.paths.rvc_model_dir)
+        rvc_voices_dir = Path(cfg.paths.rvc_voices_dir)
+        cv_path = resolve_contentvec_path(rvc_dir, prefer_int8=True)
+        fcpe_ready = (rvc_dir / "fcpe.onnx").is_file()
+        rmvpe_ready = (rvc_dir / "rmvpe_q8.onnx").is_file() or (rvc_dir / "rmvpe.onnx").is_file()
+        resolved_f0, _ = resolve_f0_model_path(rvc_dir, cfg.rvc.f0_method, prefer_int8=True)
+        rvc_voice_count = (
+            len([p for p in rvc_voices_dir.glob("*.onnx") if not p.name.startswith(".")])
+            if rvc_voices_dir.is_dir()
+            else 0
+        )
+        rvc_base_ready = cv_path is not None
+
+        result["rvc"] = {
             "ready": rvc_base_ready and rvc_voice_count > 0,
             "base_ready": rvc_base_ready,
             "contentvec_ready": cv_path is not None,
@@ -273,12 +289,11 @@ def inspect_models(cfg: AppConfig) -> dict[str, Any]:
             "voice_count": rvc_voice_count,
             "path": str(rvc_dir),
             "voices_path": str(rvc_voices_dir),
-        },
-        "ready_for_tts": audio8_ready,
-        "ready_for_enroll": registration_ready,
-        "ready_for_vc": audio8_ready and asr_ready,
-        "ready_for_rvc": rvc_base_ready and rvc_voice_count > 0,
-    }
+        }
+        result["ready_for_rvc_base"] = rvc_base_ready
+        result["ready_for_rvc"] = rvc_base_ready and rvc_voice_count > 0
+
+    return result
 
 
 @dataclass
@@ -340,17 +355,19 @@ class ModelDownloadManager:
         hf_endpoint: str | None = None,
         onnx_repo: str = AUDIO8_ONNX_REPO,
     ) -> dict[str, Any]:
+        spec = self._cfg.edition_spec
         steps: list[str] = []
-        if audio8_onnx:
-            steps.append("audio8_onnx")
-        if asr_sensevoice:
-            steps.append("asr_sensevoice")
-        if silero_vad:
-            steps.append("silero_vad")
-        if rvc_base:
+        if spec.enable_speech:
+            if audio8_onnx:
+                steps.append("audio8_onnx")
+            if asr_sensevoice:
+                steps.append("asr_sensevoice")
+            if silero_vad:
+                steps.append("silero_vad")
+        if spec.enable_rvc and (rvc_base or rvc_hq):
             steps.append("rvc_base")
         if not steps:
-            raise ValueError("Select at least one model component to download.")
+            raise ValueError("Select at least one model component supported by this edition.")
 
         with self._lock:
             if self._state.status == "running":
@@ -431,7 +448,11 @@ class ModelDownloadManager:
                         _update(
                             current_step=step,
                             percent=base_pct + 2.0,
-                            message="正在下载 RVC 低延迟基础模型 (ContentVec + FCPE)...",
+                            message=(
+                                "正在下载 RVC GPU 高精度基础模型 (ContentVec FP32 + RMVPE + FCPE)..."
+                                if rvc_hq
+                                else "正在下载 RVC 低延迟基础模型 (ContentVec INT8 + FCPE)..."
+                            ),
                         )
 
                         def _rvc_prog(
